@@ -3,7 +3,7 @@
 // @description  Emby弹幕插件 - Emby风格
 // @namespace    https://github.com/chen3861229/dd-danmaku
 // @author       chen3861229
-// @version      1.47
+// @version      1.48-local
 // @copyright    2022, RyoLee (https://github.com/RyoLee)
 // @license      MIT; https://raw.githubusercontent.com/RyoLee/emby-danmaku/master/LICENSE
 // @icon         https://github.githubassets.com/pinned-octocat.svg
@@ -14,6 +14,9 @@
 
 (async function () {
     'use strict';
+    const singletonKey = '__ddDanmakuExtensionSingleton__';
+    if (window[singletonKey]) { return; }
+    window[singletonKey] = { version: '1.48-local' };
     // ------ 用户配置 start ------
     let requireDanmakuPath = 'https://danmaku.7o7o.cc/danmaku.min.js';
     // 跨域代理 cf_worker
@@ -23,7 +26,7 @@
     // note02: url 禁止使用相对路径,非 web 环境的根路径为文件路径,非 http
     // ------ 程序内部使用,请勿更改 start ------
     const openSourceLicense = {
-        self: { version: '1.47', name: 'Emby Danmaku Extension(Forked from original:1.11)', license: 'MIT License', url: 'https://github.com/chen3861229/dd-danmaku' },
+        self: { version: '1.48-local', name: 'Emby Danmaku Extension(Forked from original:1.11)', license: 'MIT License', url: 'https://github.com/chen3861229/dd-danmaku' },
         original: { version: '1.11', name: 'Emby Danmaku Extension', license: 'MIT License', url: 'https://github.com/RyoLee/emby-danmaku' },
         jellyfinFork: { version: '1.52', name: 'Jellyfin Danmaku Extension', license: 'MIT License', url: 'https://github.com/Izumiko/jellyfin-danmaku' },
         danmaku: { version: '2.0.8', name: 'Danmaku', license: 'MIT License', url: 'https://github.com/weizhenye/Danmaku' },
@@ -200,7 +203,12 @@
         { id: 'custom', name: '自定义API优先' },
     ];
     let timeoutCallbackId;
-    const timeoutCallbackClear = () => timeoutCallbackId && clearTimeout(timeoutCallbackId);
+    const timeoutCallbackClear = () => {
+        if (timeoutCallbackId) {
+            clearTimeout(timeoutCallbackId);
+            timeoutCallbackId = null;
+        }
+    };
     const timeoutCallbackTypeOpts = [
         { id: '0', name: '不启用' , onChange: () => timeoutCallbackClear() },
         { id: '1', name: '退出播放', onChange: (ms) => {
@@ -295,6 +303,7 @@
         filterLevelDiv: 'filterLevelDiv',
         danmakuSearchNameDiv: 'danmakuSearchNameDiv',
         danmakuSearchName: 'danmakuSearchName',
+        danmakuSearchBtn: 'danmakuSearchBtn',
         danmakuEpisodeFlag: 'danmakuEpisodeFlag',
         danmakuAnimeDiv: 'danmakuAnimeDiv',
         danmakuSwitchEpisode: 'danmakuSwitchEpisode',
@@ -532,34 +541,136 @@
     }
     // ------ require end ------
 
-    /*
-     * A JavaScript implementation of the RSA Data Security, Inc. MD5 Message
-     * Digest Algorithm, as defined in RFC 1321.
-     * Version 2.2 Copyright (C) Paul Johnston 1999 - 2009
-     * Other contributors: Greg Holt, Andrew Kepert, Ydnar, Lostinet
-     * Distributed under the BSD License
-     * See http://pajhome.org.uk/crypt/md5 for more info.
-     */
-    // 简化的MD5实现，用于文件哈希计算
+    // 浏览器端增量 MD5。Web Crypto 不支持 MD5，因此不能用 subtle.digest 替代。
+    // 弹弹 play 的文件特征码是视频前 16 MiB 的 MD5。
+    const md5Shift = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const md5Table = Array.from({ length: 64 }, (_, i) =>
+        Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) | 0
+    );
+
+    function md5RotateLeft(value, amount) {
+        return (value << amount) | (value >>> (32 - amount));
+    }
+
+    function md5HexByte(value) {
+        return value.toString(16).padStart(2, '0');
+    }
+
     var SparkMD5 = {
         ArrayBuffer: function() {
-            this._buff = new DataView(new ArrayBuffer(0));
-            this._length = 0;
-            this._hash = [1732584193, -271733879, -1732584194, 271733878];
+            this.reset();
+        },
+    };
+
+    SparkMD5.ArrayBuffer.prototype.reset = function() {
+        this._state = new Int32Array([
+            0x67452301,
+            0xefcdab89 | 0,
+            0x98badcfe | 0,
+            0x10325476,
+        ]);
+        this._tail = new Uint8Array(0);
+        this._length = 0;
+        return this;
+    };
+
+    SparkMD5.ArrayBuffer.prototype._processBlock = function(bytes, offset) {
+        const words = new Int32Array(16);
+        for (let i = 0; i < 16; i++) {
+            const pos = offset + i * 4;
+            words[i] = bytes[pos]
+                | (bytes[pos + 1] << 8)
+                | (bytes[pos + 2] << 16)
+                | (bytes[pos + 3] << 24);
         }
+
+        let a = this._state[0];
+        let b = this._state[1];
+        let c = this._state[2];
+        let d = this._state[3];
+
+        for (let i = 0; i < 64; i++) {
+            let f;
+            let wordIndex;
+            if (i < 16) {
+                f = (b & c) | (~b & d);
+                wordIndex = i;
+            } else if (i < 32) {
+                f = (d & b) | (~d & c);
+                wordIndex = (5 * i + 1) % 16;
+            } else if (i < 48) {
+                f = b ^ c ^ d;
+                wordIndex = (3 * i + 5) % 16;
+            } else {
+                f = c ^ (b | ~d);
+                wordIndex = (7 * i) % 16;
+            }
+            const previousD = d;
+            d = c;
+            c = b;
+            const sum = (a + f + md5Table[i] + words[wordIndex]) | 0;
+            b = (b + md5RotateLeft(sum, md5Shift[i])) | 0;
+            a = previousD;
+        }
+
+        this._state[0] = (this._state[0] + a) | 0;
+        this._state[1] = (this._state[1] + b) | 0;
+        this._state[2] = (this._state[2] + c) | 0;
+        this._state[3] = (this._state[3] + d) | 0;
     };
 
     SparkMD5.ArrayBuffer.prototype.append = function(arrayBuffer) {
-        console.log('[SparkMD5] append called with buffer size:', arrayBuffer.byteLength);
-        // 简化实现：直接使用crypto API如果可用
+        const input = arrayBuffer instanceof Uint8Array
+            ? arrayBuffer
+            : new Uint8Array(arrayBuffer);
+        this._length += input.byteLength;
+
+        const bytes = new Uint8Array(this._tail.byteLength + input.byteLength);
+        bytes.set(this._tail, 0);
+        bytes.set(input, this._tail.byteLength);
+
+        let offset = 0;
+        while (offset + 64 <= bytes.byteLength) {
+            this._processBlock(bytes, offset);
+            offset += 64;
+        }
+        this._tail = new Uint8Array(bytes.subarray(offset));
         return this;
     };
 
     SparkMD5.ArrayBuffer.prototype.end = function() {
-        // 返回32位MD5哈希值（官方API要求）
-        const mockHash = 'a1b2c3d4e5f6789012345678901234567890abcd'.substring(0, 32);
-        console.log('[SparkMD5] end called, returning 32-bit MD5 hash:', mockHash);
-        return mockHash;
+        const tailLength = this._tail.byteLength;
+        const zeroPadding = tailLength < 56 ? 56 - tailLength : 120 - tailLength;
+        const finalBytes = new Uint8Array(tailLength + zeroPadding + 8);
+        finalBytes.set(this._tail, 0);
+        finalBytes[tailLength] = 0x80;
+
+        const bitLengthLow = (this._length * 8) >>> 0;
+        const bitLengthHigh = Math.floor(this._length / 0x20000000) >>> 0;
+        const lengthOffset = finalBytes.byteLength - 8;
+        for (let i = 0; i < 4; i++) {
+            finalBytes[lengthOffset + i] = (bitLengthLow >>> (8 * i)) & 0xff;
+            finalBytes[lengthOffset + 4 + i] = (bitLengthHigh >>> (8 * i)) & 0xff;
+        }
+        for (let offset = 0; offset < finalBytes.byteLength; offset += 64) {
+            this._processBlock(finalBytes, offset);
+        }
+
+        let digest = '';
+        for (let i = 0; i < 4; i++) {
+            const word = this._state[i];
+            digest += md5HexByte(word & 0xff)
+                + md5HexByte((word >>> 8) & 0xff)
+                + md5HexByte((word >>> 16) & 0xff)
+                + md5HexByte((word >>> 24) & 0xff);
+        }
+        this.reset();
+        return digest;
     };
 
     class EDE {
@@ -578,6 +689,34 @@
             this.bangumiInfo = {};
             this.itemId = '';
             this.tempLsValues = {}; // 临时存储的由程序更改后的 ls 值
+            this.loadGeneration = 0;
+            this.loadController = null;
+            this.activeLoadItemId = '';
+            this.boundPlayer = null;
+            this.playbackEvents = null;
+            this.playbackManager = null;
+            this.playbackStartGeneration = 0;
+            this.playbackStartTimeoutId = null;
+            this.h5VideoAdapter = null;
+            this.nativeMediaObserver = null;
+            this.nativeMediaMonitorIntervalId = null;
+            this.nativeMediaMonitorTimeoutId = null;
+            this.nativeMediaMonitorGeneration = 0;
+            this.waiterCancels = [];
+            this.headerClockIntervalId = null;
+            this.uiInitPromise = null;
+            this.listenerRetryTimeoutId = null;
+            this.listenerGeneration = 0;
+            this.dialogOpening = false;
+            this.dialogRoot = null;
+            this.dialogContainer = null;
+            this.dialogGeneration = 0;
+            this.dialogLogUnsubscribe = null;
+            this.searchGeneration = 0;
+            this.searchController = null;
+            this.searchDialogContainer = null;
+            this.styledMedia = null;
+            this.originalMediaPosition = '';
         }
     }
 
@@ -590,6 +729,8 @@
             this.originalOnerror = null;
             this.value = '';
             this.listeners = [];
+            this.lineCount = 0;
+            this.maxLength = 200000;
             this.ERROR = { text: 'ERROR', emoji: '❗️' };
             this.WARN = { text: 'WARN', emoji: '⚠️' };
             this.INFO = { text: 'INFO', emoji: '❕' };
@@ -598,18 +739,15 @@
             if (this.initialized) { return this; }
             console.error = (...args) => {
                 this.originalError.apply(console, args);
-                this.value += this.format(this.ERROR, args);
-                this.notifyListeners();
+                this.append(this.ERROR, args);
             };
             console.warn = (...args) => {
                 this.originalWarn.apply(console, args);
-                this.value += this.format(this.WARN, args);
-                this.notifyListeners();
+                this.append(this.WARN, args);
             };
             console.log = (...args) => {
                 this.originalLog.apply(console, args);
-                this.value += this.format(this.INFO, args);
-                this.notifyListeners();
+                this.append(this.INFO, args);
             };
             this.originalOnerror = window.onerror;
             window.onerror = (...args) => {
@@ -627,7 +765,10 @@
                 console.warn = this.originalWarn;
                 console.log = this.originalLog;
                 window.onerror = this.originalOnerror;
-                clearValue && (this.value = '');
+                if (clearValue) {
+                    this.value = '';
+                    this.lineCount = 0;
+                }
                 this.listeners = [];
                 this.initialized = false;
             }
@@ -636,53 +777,199 @@
         format(level, args) {
             const emoji = level.emoji ? `[${level.emoji}] ` : '';
             return `[${new Date(Date.now()).toLocaleString()}] [${level.text}] ${emoji}: `
-                + args.map(arg => arg instanceof Error ? arg.message : (typeof arg === 'string' ? arg : JSON.stringify(arg)))
+                + args.map(arg => this.formatValue(arg))
                 .join(' ') + '\n';
+        }
+        formatValue(arg) {
+            if (arg instanceof Error) { return arg.stack || arg.message; }
+            if (typeof arg === 'string') { return arg; }
+            try {
+                const value = JSON.stringify(arg);
+                if (value !== undefined) { return value; }
+            } catch (error) {
+                // 循环引用、BigInt 或自定义 toJSON 异常时降级，日志代理不能反向破坏页面。
+            }
+            try {
+                return String(arg);
+            } catch (error) {
+                return '[无法序列化的日志参数]';
+            }
+        }
+        append(level, args) {
+            const entry = this.format(level, args);
+            this.value += entry;
+            this.lineCount += (entry.match(/\n/g) || []).length;
+            if (this.value.length > this.maxLength) {
+                const trimFrom = this.value.length - this.maxLength;
+                const nextLine = this.value.indexOf('\n', trimFrom);
+                this.value = this.value.slice(nextLine >= 0 ? nextLine + 1 : trimFrom);
+                this.lineCount = (this.value.match(/\n/g) || []).length;
+            }
+            this.notifyListeners();
         }
         on(valueChangedCallback) {
             if (valueChangedCallback.toString().includes('console.log')
                 || valueChangedCallback.toString().includes('console.error')) {
                 throw new Error('The callback function must not contain console.log or console.error to avoid infinite loops.');
             }
-            this.listeners.push(() => valueChangedCallback(this.value));
+            const listener = () => valueChangedCallback(this.value, this.lineCount);
+            this.listeners.push(listener);
+            return () => {
+                const index = this.listeners.indexOf(listener);
+                if (index >= 0) { this.listeners.splice(index, 1); }
+            };
         }
-        notifyListeners() { this.listeners.forEach(listener => listener()); }
-        clearValue() { this.value = ''; this.notifyListeners(); }
+        notifyListeners() { this.listeners.slice().forEach(listener => listener()); }
+        clearValue() { this.value = ''; this.lineCount = 0; this.notifyListeners(); }
     }
 
-    function initListener() {
-        const _media = document.querySelector(mediaQueryStr);
+    function isListenerTokenCurrent(listenerToken) {
+        return !!window.ede && listenerToken === window.ede.listenerGeneration;
+    }
+
+    async function initListener(listenerToken) {
+        if (!isListenerTokenCurrent(listenerToken)) { return false; }
+        const _media = getActiveMedia();
         // 页面未加载
         if (!_media) {
             window.ede.episode_info && (window.ede.episode_info = null);
             return;
         }
-        if (_media.getAttribute('ede_listening')) { return; }
+        if (!isListenerTokenCurrent(listenerToken)) { return false; }
         console.log('正在初始化Listener');
-        playbackEventsRefresh({ 'playbackstart': onPlaybackStart });
-        playbackEventsRefresh({ 'playbackstop': onPlaybackStop });
-        _media.setAttribute('ede_listening', true);
         refreshEventListener({ 'video-osd-show': onVideoOsdShow });
         refreshEventListener({ 'video-osd-hide': onVideoOsdHide });
+        const player = await playbackEventsRefresh(listenerToken);
+        if (!isListenerTokenCurrent(listenerToken)) { return false; }
+        if (!player) {
+            console.warn('播放器尚未就绪,稍后重试Listener初始化');
+            return false;
+        }
+        _media.setAttribute('ede_listening', 'true');
         console.log('Listener初始化完成');
-        if (OS.isAndroidEmbyNoisyX() || OS.isEmbyUWP()) {
+        if (isListenerTokenCurrent(listenerToken) && (OS.isAndroidEmbyNoisyX() || OS.isEmbyUWP())) {
             console.log('检测为特定平台版(安卓小秘版或UWP版),首次播放未触发 playbackstart 事件,手动初始化弹幕环境');
             loadDanmaku(LOAD_TYPE.INIT);
         }
+        return true;
+    }
+
+    function getCurrentPlaybackItemId() {
+        const playbackManager = window.ede && window.ede.playbackManager;
+        if (!playbackManager || typeof playbackManager.currentItem !== 'function') { return ''; }
+        try {
+            const item = playbackManager.currentItem();
+            return item && item.Id ? item.Id : '';
+        } catch (error) {
+            console.warn('读取播放器当前项目失败:', error);
+            return '';
+        }
+    }
+
+    function cancelPlaybackStartConfirmation() {
+        const ede = window.ede;
+        if (!ede) { return -1; }
+        if (ede.playbackStartTimeoutId) {
+            clearTimeout(ede.playbackStartTimeoutId);
+            ede.playbackStartTimeoutId = null;
+        }
+        return ++ede.playbackStartGeneration;
+    }
+
+    function activatePlaybackItem(itemId, eventType, confirmationGeneration) {
+        const ede = window.ede;
+        if (!ede || !itemId || (confirmationGeneration !== undefined
+            && confirmationGeneration !== ede.playbackStartGeneration)
+        ) { return; }
+        const previousItemId = ede.activeLoadItemId || ede.itemId;
+        if (previousItemId && previousItemId !== itemId && ede.dialogContainer) {
+            const dialogRoot = ede.dialogRoot;
+            const dialogContainer = ede.dialogContainer;
+            const dialogGeneration = ede.dialogGeneration;
+            if (dialogRoot) { closeEmbyDialog(dialogRoot); }
+            cleanupDialogState(dialogContainer, dialogGeneration);
+        }
+        ede.playbackStartTimeoutId = null;
+        console.log(eventType);
+        ede.itemId = itemId;
+        ede.activeLoadItemId = itemId;
+        loadDanmaku(LOAD_TYPE.INIT, itemId);
+    }
+
+    function preparePendingPlaybackItem(itemId) {
+        const ede = window.ede;
+        const activeItemId = ede && (ede.activeLoadItemId || ede.itemId);
+        if (!ede || !itemId || !activeItemId || itemId === activeItemId) { return; }
+        // currentItem() 在切集时可能暂时仍是上一集。先撤下旧画面，避免确认期间显示错误弹幕。
+        cancelActiveLoad();
+        destroyDanmakuVisuals(true);
+        if (ede.dialogContainer) {
+            const dialogRoot = ede.dialogRoot;
+            const dialogContainer = ede.dialogContainer;
+            const dialogGeneration = ede.dialogGeneration;
+            if (dialogRoot) { closeEmbyDialog(dialogRoot); }
+            cleanupDialogState(dialogContainer, dialogGeneration);
+        }
+    }
+
+    function confirmPlaybackStartItem(eventItemId, eventType, confirmationGeneration, attempt = 0) {
+        const ede = window.ede;
+        if (!ede || confirmationGeneration !== ede.playbackStartGeneration) { return; }
+        const currentItemId = getCurrentPlaybackItemId();
+        if (currentItemId === eventItemId) {
+            activatePlaybackItem(eventItemId, eventType, confirmationGeneration);
+            return;
+        }
+        if (attempt >= 7) {
+            // 某些 Emby 客户端更新 currentItem() 很慢，不能因此永久丢弃权威的 playbackstart。
+            console.warn(`播放器项目确认超时，采用 playbackstart 目标: ${eventItemId}, 当前项目暂为: ${currentItemId || 'unknown'}`);
+            activatePlaybackItem(eventItemId, eventType, confirmationGeneration);
+            return;
+        }
+        ede.playbackStartTimeoutId = setTimeout(() => {
+            confirmPlaybackStartItem(eventItemId, eventType, confirmationGeneration, attempt + 1);
+        }, 100);
     }
 
     function onPlaybackStart(e, state) {
-        console.log(e.type);
-        loadDanmaku(LOAD_TYPE.INIT);
+        const eventItemId = state && state.NowPlayingItem ? state.NowPlayingItem.Id : '';
+        const currentItemId = getCurrentPlaybackItemId();
+        const confirmationGeneration = cancelPlaybackStartConfirmation();
+        if (eventItemId && currentItemId && eventItemId !== currentItemId) {
+            console.log(`等待播放器确认 playbackstart: ${eventItemId}, 当前项目暂为: ${currentItemId}`);
+            preparePendingPlaybackItem(eventItemId);
+            confirmPlaybackStartItem(eventItemId, e.type, confirmationGeneration);
+            return;
+        }
+        const itemId = currentItemId || eventItemId;
+        if (!itemId) { return; }
+        activatePlaybackItem(itemId, e.type, confirmationGeneration);
     }
 
     function onPlaybackStop(e, state) {
-        console.log(e.type);
-        onPlaybackStopPct(e, state);
-        if (lsGetItem(lsKeys.osdHeaderClockEnable.id)) {
-            removeHeaderClock();
+        const stoppedItemId = state && state.NowPlayingItem ? state.NowPlayingItem.Id : '';
+        const currentItemId = getCurrentPlaybackItemId();
+        const activeItemId = window.ede && window.ede.activeLoadItemId;
+        // 身份校验必须在 Bangumi、时钟、过滤器等任何副作用之前。
+        if (!stoppedItemId || (currentItemId && stoppedItemId !== currentItemId)
+            || (activeItemId && stoppedItemId !== activeItemId)
+        ) {
+            console.log(`忽略过期 playbackstop: ${stoppedItemId || 'unknown'}, 当前项目: ${currentItemId || activeItemId || 'unknown'}`);
+            return;
         }
-        danmakuAutoFilterCancel();
+        console.log(e.type);
+        try {
+            onPlaybackStopPct(e, state);
+        } catch (error) {
+            console.error('播放停止状态处理失败:', error);
+        } finally {
+            if (lsGetItem(lsKeys.osdHeaderClockEnable.id)) {
+                removeHeaderClock();
+            }
+            danmakuAutoFilterCancel();
+        }
+        cancelActiveLoad();
+        destroyDanmakuVisuals(true);
     }
 
     function onVideoOsdShow(e) {
@@ -704,7 +991,8 @@
 
     function initUI() {
         // 已初始化
-        if (getById(eleIds.danmakuCtr)) { return; }
+        if (getById(eleIds.danmakuCtr)) { return Promise.resolve(); }
+        if (window.ede.uiInitPromise) { return window.ede.uiInitPromise; }
         console.log('正在初始化UI');
 
         // ApiClient.isMinServerVersion("4.8.0.00"); 可以精确对比客户端指定版本小于当前版本,但此处暂时不需要
@@ -718,15 +1006,11 @@
 
         // 弹幕按钮父容器 div,延时判断,精确 dom query 时播放器 UI 小概率暂未渲染
         const ctrlWrapperQueryStr = `${mediaContainerQueryStr} .videoOsdBottom-maincontrols`;
-        waitForElement(ctrlWrapperQueryStr, (wrapper) => {
-            const commonWrapper = getByClass(classes.videoOsdBottomButtons += notHide, wrapper);
-            if (commonWrapper) {
-                wrapper = commonWrapper;
-            } else {
-                // Emby 客户端启动时会检测鼠标设备,无鼠标时, commonWrapper 将会 hide
-                // 手动模拟无鼠标步骤为浏览器页签打开后不要动鼠标,仅使用键盘操作
-                wrapper = getByClass(classes.videoOsdBottomButtonsTopRight, wrapper);
-            }
+        const uiInitPromise = waitForElement(ctrlWrapperQueryStr, null, 0, check_interval, 'ui').then((mainControls) => {
+            if (getById(eleIds.danmakuCtr)) { return; }
+            const commonWrapper = getByClass(classes.videoOsdBottomButtons + notHide, mainControls);
+            const topRightWrapper = getByClass(classes.videoOsdBottomButtonsTopRight, mainControls);
+            const wrapper = commonWrapper || topRightWrapper || mainControls;
             // 在老客户端上存在右侧按钮,在右侧按钮前添加
             const rightButtons = getByClass(classes.videoOsdBottomButtonsRight, wrapper);
             const menubar = document.createElement('div');
@@ -743,7 +1027,15 @@
                 menubar.appendChild(embyButton(opt, opt.onClick));
             });
             console.log('UI初始化完成');
-        }, 0);
+        }).catch((error) => {
+            if (!isAbortError(error)) { console.error('UI初始化失败:', error); }
+        }).then(() => {
+            if (window.ede && window.ede.uiInitPromise === uiInitPromise) {
+                window.ede.uiInitPromise = null;
+            }
+        });
+        window.ede.uiInitPromise = uiInitPromise;
+        return uiInitPromise;
     }
 
     async function getEmbyItemInfo() {
@@ -755,29 +1047,44 @@
         return await ApiClient.getItem(ApiClient.getCurrentUserId(), id);
     }
 
-    async function fetchSearchEpisodes(anime, episode, prefix) {
+    async function fetchSearchEpisodes(anime, episode, prefix, tmdbId, signal) {
         if (!anime) { throw new Error('anime is required'); }
-        // 使用传入的 prefix 构造 URL
-        const url = `${prefix}/search/episodes?anime=${anime}${episode ? `&episode=${episode}` : ''}`;
-        const searchResult = await fetchJson(url)
+        const apiPrefix = typeof prefix === 'string' && prefix.trim()
+            ? prefix.trim().replace(/\/$/, '')
+            : dandanplayApi.prefix.replace(/\/$/, '');
+        const params = new URLSearchParams();
+        params.set('anime', anime);
+        if (episode !== undefined && episode !== null && episode !== '' && episode !== 'movie') {
+            params.set('episode', episode);
+        }
+        if (tmdbId) {
+            params.set('tmdbId', tmdbId);
+        }
+        const url = `${apiPrefix}/search/episodes?${params.toString()}`;
+        const searchResult = await fetchJson(url, { signal })
             .catch((error) => {
+                if (error && error.name === 'AbortError') { throw error; }
                 console.error(`[API请求] search/episodes 查询失败: ${error.message}`);
                 return null;
             });
-        console.log(`[API请求] search/episodes 查询成功`, searchResult);
+        if (searchResult && !Array.isArray(searchResult.animes)) {
+            searchResult.animes = [];
+        }
+        console.log(`[API请求] search/episodes 查询完成`, searchResult);
         return searchResult;
     }
 
-    async function fetchComment(episodeId) {
+    async function fetchComment(episodeId, signal, apiPrefix) {
         // 优先使用当前匹配信息中记录的 API 地址
-        const prefix = window.ede.episode_info?.apiPrefix || dandanplayApi.prefix;
+        const prefix = apiPrefix || window.ede.episode_info?.apiPrefix || dandanplayApi.prefix;
         const url = `${prefix}/comment/${episodeId}?withRelated=true&chConvert=${window.ede.chConvert}`;
-        return fetchJson(url)
+        return fetchJson(url, { signal })
             .then((data) => {
                 console.log('[获取]弹幕成功: ' + data.comments.length);
                 return data.comments;
             })
             .catch((error) => {
+                if (error && error.name === 'AbortError') { throw error; }
                 console.log('[获取]弹幕失败:', error);
                 return null;
             });
@@ -923,6 +1230,9 @@
 
     async function fetchJson(url, opts = {}) {
         const { token, headers, body } = opts;
+        // 只使用调用者显式传入的 signal；设置页搜索、Bangumi 更新等请求
+        // 不应被当前播放项切换时的 loadController 误取消。
+        const signal = opts.signal;
         let { method = 'GET' } = opts;
         if (method === 'GET' && body) {
             method = 'POST';
@@ -945,6 +1255,7 @@
                 method: method,
                 headers: requestHeaders,
                 body: requestBody,
+                signal: signal,
             });
             if (!response.ok) {
                 throw new Error(`HTTP error! Status: ${response.status}`);
@@ -963,17 +1274,21 @@
         }
     }
 
-    async function getMapByEmbyItemInfo() {
+    async function getMapByEmbyItemInfo(expectedItemId) {
         let item = await getEmbyItemInfo();
+        // playbackstart 可能早于 playbackManager.currentItem() 切换完成。加载链已经
+        // 知道目标 ItemId 时直接读取目标项目，避免先为上一集做完整哈希/匹配再丢弃。
+        if (expectedItemId && (!item || item.Id !== expectedItemId)) {
+            item = await fatchEmbyItemInfo(expectedItemId);
+        }
         if (!item) {
             // this only working on quickDebug
-            item = await fatchEmbyItemInfo(window.ede.itemId);
+            item = await fatchEmbyItemInfo(expectedItemId || window.ede.itemId);
         }
         if (!item) { return null; } // getEmbyItemInfo from playbackManager null, will next called
         if (!['Episode', 'Movie'].includes(item.Type)) {
             return console.error('不支持的类型');
         }
-        window.ede.itemId = item.Id;
         let _id;
         let animeName;
         let episodeName;
@@ -991,7 +1306,7 @@
                 episodeName = seriesName + (seasonNumber && seasonNumber !== 1 ? ` ${seasonNumber}` : '');
             }
             animeName = seriesName;
-            if (seasonNumber != 1) {
+            if (seasonNumber !== undefined && seasonNumber !== null && seasonNumber != 1) {
                 animeName += ' ' + seasonNumber;
             }
         } else {
@@ -1025,6 +1340,44 @@
         const mediaSource = item.MediaSources && item.MediaSources[0];
         console.log(`[Stream] 最终MediaSources数量: ${item.MediaSources ? item.MediaSources.length : 0}`);
 
+        const seriesOrMovieId = item.SeriesId || item.Id;
+        let seriesOrMovieInfo = item;
+        if (seriesOrMovieId !== item.Id) {
+            try {
+                seriesOrMovieInfo = await fatchEmbyItemInfo(seriesOrMovieId) || item;
+            } catch (error) {
+                console.warn('[自动匹配] 获取父级 Series 元数据失败:', error);
+            }
+        }
+        const animeOriginalTitle = seriesOrMovieInfo.OriginalTitle || '';
+        const providerIds = seriesOrMovieInfo.ProviderIds || item.ProviderIds || {};
+
+        const mediaPath = (mediaSource && mediaSource.Path) || item.Path || '';
+        const mediaBaseName = mediaPath ? mediaPath.split(/[\\/]/).pop() : '';
+        const fileName = mediaBaseName || episodeName || item.Name || animeName;
+        const titleVariants = [];
+        const addTitleVariant = (value) => {
+            if (value && !titleVariants.includes(value)) {
+                titleVariants.push(value);
+            }
+        };
+        addTitleVariant(episodeName);
+        addTitleVariant(animeName);
+        addTitleVariant(seriesName || item.Name);
+        addTitleVariant(animeOriginalTitle);
+        if (item.Type === 'Episode' && seriesName && seasonNumber !== undefined && episodeNumber !== undefined) {
+            addTitleVariant(`${seriesName} S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`);
+            addTitleVariant(`${seriesName} Season ${seasonNumber}`);
+            addTitleVariant(`${seriesName} 第${seasonNumber}季`);
+            addTitleVariant(`${seriesName} ${seasonNumber}`);
+            if (animeOriginalTitle) {
+                addTitleVariant(`${animeOriginalTitle} S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`);
+                addTitleVariant(`${animeOriginalTitle} Season ${seasonNumber}`);
+                addTitleVariant(`${animeOriginalTitle} 第${seasonNumber}季`);
+                addTitleVariant(`${animeOriginalTitle} ${seasonNumber}`);
+            }
+        }
+
         // 参考embyToLocalPlayer项目的方式构建流媒体URL
         let streamUrl = null;
         if (mediaSource) {
@@ -1032,15 +1385,15 @@
             const mediaSourceId = mediaSource.Id;
             const deviceId = ApiClient.deviceId();
             const apiKey = ApiClient.accessToken();
-            const serverAddress = ApiClient.serverAddress();
-
-            // 检测是否为Emby服务器
-            const isEmby = serverAddress.includes('/emby/') || ApiClient.appName().toLowerCase().includes('emby');
-            const extraStr = isEmby ? '/emby' : '';
-
-            // 构建流媒体URL，参考embyToLocalPlayer的方式
+            const serverAddress = ApiClient.serverAddress().replace(/\/$/, '');
             const container = item.Path ? item.Path.split('.').pop() : 'mkv';
-            streamUrl = `${serverAddress}${extraStr}/videos/${itemId}/stream?DeviceId=${deviceId}&MediaSourceId=${mediaSourceId}&api_key=${apiKey}&Static=true&Container=${container}`;
+            const streamParams = new URLSearchParams();
+            streamParams.set('DeviceId', deviceId);
+            streamParams.set('MediaSourceId', mediaSourceId);
+            streamParams.set('api_key', apiKey);
+            streamParams.set('Static', 'true');
+            streamParams.set('Container', container);
+            streamUrl = `${serverAddress}/Videos/${itemId}/stream?${streamParams.toString()}`;
 
             console.log(`[Stream] 认证信息 - ApiKey: ${apiKey ? '已获取' : '未获取'}, DeviceId: ${deviceId}`);
         } else {
@@ -1048,6 +1401,7 @@
         }
 
         return {
+            itemId: item.Id,
             _id: _id,
             _id_key: _id_key,
             _season_key: _season_key,
@@ -1055,11 +1409,19 @@
             animeId: animeId,
             episode: episode, // this is episode index, not a program index
             animeName: animeName,
-            seriesOrMovieId: item.SeriesId || item.Id,
-            // 新增：提取匹配所需的文件信息
+            animeOriginalTitle,
+            seriesOrMovieId,
+            mediaType: item.Type,
+            seasonId: item.SeasonId,
+            titleVariants,
+            fileName,
+            mediaPath,
+            providerIds,
+            tmdbId: providerIds.Tmdb || providerIds.TMDB || '',
+            // 提取匹配所需的文件信息
             streamUrl: streamUrl,
-            size: mediaSource?.Size,
-            duration: (mediaSource?.RunTimeTicks || 0) / 10000000, // Ticks to seconds
+            size: (mediaSource && mediaSource.Size) || item.Size,
+            duration: ((mediaSource && mediaSource.RunTimeTicks) || item.RunTimeTicks || 0) / 10000000, // Ticks to seconds
             episodeName: episodeName,
             seriesName,
             seasonNumber,
@@ -1067,144 +1429,275 @@
         };
     }
 
-    // 通过缓存中的剧集名称与偏移量进行匹配
-    async function lsSeasonSearchEpisodes(_season_key, episode) {
+    function getApiConfigs() {
+        return {
+            official: {
+                name: '官方API',
+                prefix: corsProxy + 'https://api.dandanplay.net/api/v2',
+                enabled: lsGetItem(lsKeys.useOfficialApi.id),
+            },
+            custom: {
+                name: '自定义API',
+                prefix: lsGetItem(lsKeys.customApiPrefix.id),
+                enabled: lsGetItem(lsKeys.useCustomApi.id),
+            },
+        };
+    }
+
+    function getApiPriority() {
+        const stored = lsGetItem(lsKeys.apiPriority.id);
+        if (Array.isArray(stored)) { return stored; }
+        return stored === 'custom' ? ['custom', 'official'] : ['official', 'custom'];
+    }
+
+    function getEnabledApis(apiConfigs = getApiConfigs(), apiPriority = getApiPriority()) {
+        const orderedKeys = apiPriority.slice();
+        Object.keys(apiConfigs).forEach(apiKey => {
+            if (!orderedKeys.includes(apiKey)) { orderedKeys.push(apiKey); }
+        });
+        return orderedKeys
+            .map(apiKey => ({ apiKey, config: apiConfigs[apiKey] }))
+            .filter(entry => entry.config && entry.config.enabled
+                && typeof entry.config.prefix === 'string' && entry.config.prefix.trim());
+    }
+
+    function getEpisodeCacheKey(_episode_key) {
+        const enabledApis = getEnabledApis().map(entry => entry.apiKey);
+        // 1.48 修复了伪哈希、错季候选和集数选择。升级逐集缓存命名空间，
+        // 避免旧版自动写入的错误结果继续短路新匹配；季度手动映射使用独立 key，仍会保留。
+        return lsLocalKeys.apiPrefix + `v2_${enabledApis.join('_')}_` + _episode_key;
+    }
+
+    // 手动选过的季度映射优先于哈希和模糊猜测，并保留其 API 来源。
+    async function lsSeasonSearchEpisodes(_season_key, episode, apiConfigs, apiPriority, itemInfoMap = {}, signal) {
         const seasonInfoListStr = window.localStorage.getItem(_season_key);
-        if (!seasonInfoListStr) {
+        if (!seasonInfoListStr) { return null; }
+        let seasonInfoList;
+        try {
+            seasonInfoList = JSON.parse(seasonInfoListStr);
+        } catch (error) {
+            console.warn('seasonInfo 缓存损坏，忽略:', error);
             return null;
         }
-        const seasonInfoList = JSON.parse(seasonInfoListStr);
-        let minPositiveDiff = Infinity;
-        let selectedSeasonInfo = null;
-        for (let i = 0; i < seasonInfoList.length; i++) {
+        if (!Array.isArray(seasonInfoList)) { return null; }
+
+        const enabledApis = getEnabledApis(apiConfigs, apiPriority);
+        for (let i = seasonInfoList.length - 1; i >= 0; i--) {
             const seasonInfo = seasonInfoList[i];
-            const adjustedEpisode = episode + seasonInfo.episodeOffset;
-            if (adjustedEpisode > 0 && adjustedEpisode < minPositiveDiff) {
-                minPositiveDiff = adjustedEpisode;
-                selectedSeasonInfo = seasonInfo;
+            if (!seasonInfo || !seasonInfo.name) { continue; }
+            const newEpisode = Number(episode) + Number(seasonInfo.episodeOffset || 0);
+            if (!Number.isFinite(newEpisode) || newEpisode <= 0) { continue; }
+            const orderedApis = enabledApis.slice().sort((a, b) => {
+                const aPreferred = a.config.prefix === seasonInfo.apiPrefix ? 1 : 0;
+                const bPreferred = b.config.prefix === seasonInfo.apiPrefix ? 1 : 0;
+                return bPreferred - aPreferred;
+            });
+            for (const entry of orderedApis) {
+                const tmdbId = entry.apiKey === 'official' ? itemInfoMap.tmdbId : null;
+                const animaInfo = await fetchSearchEpisodes(
+                    seasonInfo.name,
+                    newEpisode,
+                    entry.config.prefix,
+                    tmdbId,
+                    signal
+                );
+                const selectedAnime = selectBestMatch(seasonInfo.name, animaInfo && animaInfo.animes, {
+                    seasonNumber: itemInfoMap.seasonNumber,
+                    episode: newEpisode,
+                    mediaType: itemInfoMap.mediaType,
+                    animeId: seasonInfo.animeId,
+                    episodeWasFiltered: true,
+                });
+                if (!selectedAnime) { continue; }
+                seasonInfo.apiPrefix = entry.config.prefix;
+                seasonInfo.apiName = entry.config.name;
+                seasonInfo.animeId = selectedAnime.animeId;
+                window.localStorage.setItem(_season_key, JSON.stringify(seasonInfoList));
+                console.log(`命中seasonInfo缓存: ${seasonInfo.name},偏移量: ${seasonInfo.episodeOffset},集: ${newEpisode}`);
+                return {
+                    animaInfo: { animes: [selectedAnime] },
+                    newEpisode,
+                    apiPrefix: entry.config.prefix,
+                    apiName: entry.config.name,
+                };
             }
-        }
-        if (selectedSeasonInfo) {
-            const newEpisode = episode + selectedSeasonInfo.episodeOffset;
-            console.log(`命中seasonInfo缓存: ${selectedSeasonInfo.name},偏移量: ${selectedSeasonInfo.episodeOffset},集: ${newEpisode}`);
-            const animaInfo = await fetchSearchEpisodes(selectedSeasonInfo.name, newEpisode);
-            return { animaInfo, newEpisode, };
         }
         return null;
     }
 
-    async function autoFailback(animeName, episodeIndex, seriesOrMovieId) {
-        let rvt = await movieAutoFailback(animeName, episodeIndex);
-        if (rvt) { return rvt; }
-
+    async function autoFailback(animeName, episodeIndex, seriesOrMovieId, apiConfig, context = {}, signal) {
+        if (context.mediaType === 'Movie') {
+            const movieResult = await movieAutoFailback(animeName, apiConfig.prefix, context, signal);
+            if (movieResult) { return movieResult; }
+        }
         const seriesOrMovieInfo = await ApiClient.getItem(ApiClient.getCurrentUserId(), seriesOrMovieId);
-        
-        
-        const animeOriginalTitle = seriesOrMovieInfo.OriginalTitle;
-        rvt = await oriTitleAutoFailback(animeName, episodeIndex, animeOriginalTitle);
-        if (rvt) { return rvt; }
+        const animeOriginalTitle = seriesOrMovieInfo && seriesOrMovieInfo.OriginalTitle;
+        return oriTitleAutoFailback(animeName, episodeIndex, animeOriginalTitle, apiConfig.prefix, context, signal);
     }
 
-    async function tmdbAutoFailback(animeName, episodeIndex, tmdbId) {
+    async function tmdbAutoFailback(animeName, episodeIndex, tmdbId, prefix, context = {}, signal) {
         if (!tmdbId) { return null; }
         console.log(`标题名: ${animeName},自动匹配未查询到结果,将使用元信息中的 tmdbId,重试一次`);
-        animaInfo = await fetchSearchEpisodes(animeOriginalTitle, episodeIndex);
-        if (animaInfo.animes.length < 1) { return null; }
-        console.log(`使用原标题名: ${animeOriginalTitle},自动匹配成功`);
-        return { animeName, animaInfo, animeOriginalTitle, };
+        const animaInfo = await fetchSearchEpisodes(animeName, episodeIndex, prefix, tmdbId, signal);
+        const selectedAnime = selectBestMatch(animeName, animaInfo && animaInfo.animes, {
+            ...context,
+            episode: episodeIndex,
+            episodeWasFiltered: true,
+        });
+        return selectedAnime ? { animeName, animaInfo: { animes: [selectedAnime] } } : null;
     }
 
-    async function oriTitleAutoFailback(animeName, episodeIndex, animeOriginalTitle) {
+    async function oriTitleAutoFailback(animeName, episodeIndex, animeOriginalTitle, prefix, context = {}, signal) {
         // from: https://github.com/Izumiko/jellyfin-danmaku/blob/jellyfin/ede.js#L886
         // const seriesOrMovieInfo = await ApiClient.getItem(ApiClient.getCurrentUserId(), seriesOrMovieId);
         // if (!seriesOrMovieInfo.OriginalTitle) { return null; }
         if (!animeOriginalTitle) { return null; }
         console.log(`标题名: ${animeName},自动匹配未查询到结果,将使用原标题名,重试一次`);
-        // const animeOriginalTitle = seriesOrMovieInfo.OriginalTitle;
-        animaInfo = await fetchSearchEpisodes(animeOriginalTitle, episodeIndex);
-        if (animaInfo.animes.length < 1) { return null; }
+        const animaInfo = await fetchSearchEpisodes(animeOriginalTitle, episodeIndex, prefix, null, signal);
+        const selectedAnime = selectBestMatch(animeOriginalTitle, animaInfo && animaInfo.animes, {
+            ...context,
+            episode: episodeIndex,
+            episodeWasFiltered: true,
+        });
+        if (!selectedAnime) { return null; }
         console.log(`使用原标题名: ${animeOriginalTitle},自动匹配成功`);
-        return { animeName, animaInfo, animeOriginalTitle, };
+        return { animeName, animaInfo: { animes: [selectedAnime] }, animeOriginalTitle };
     }
 
-    async function movieAutoFailback(animeName, episodeIndex) {
+    async function movieAutoFailback(animeName, prefix, context = {}, signal) {
         console.log(`自动匹配未查询到结果,可能为非番剧,将移除章节过滤,重试一次`);
-        let animaInfo = await fetchSearchEpisodes(animeName);
-        if (animaInfo.animes.length > 0) {
-            console.log(`移除章节过滤,自动匹配成功,转换为目标章节索引 0`);
-            if (isNaN(episodeIndex)) { episodeIndex = 0; }
-            // const episodeInfo = animaInfo.animes[0].episodes[episodeIndex - 1 ?? 0];
-            const episodeInfo = animaInfo.animes[0].episodes[episodeIndex];
-            if (!episodeInfo) {
-                return null;
-            }
-            animaInfo.animes[0].episodes = [episodeInfo];
-            return { animeName, animaInfo, };
-        }
+        const animaInfo = await fetchSearchEpisodes(animeName, null, prefix, null, signal);
+        const selectedAnime = selectBestMatch(animeName, animaInfo && animaInfo.animes, {
+            ...context,
+            mediaType: 'Movie',
+            episode: 'movie',
+        });
+        return selectedAnime ? { animeName, animaInfo: { animes: [selectedAnime] } } : null;
     }
 
     // 智能匹配函数：从候选列表中选择最佳匹配
-    function selectBestMatch(searchTitle, candidates) {
-        if (!candidates || candidates.length === 0) return null;
+    function selectBestMatch(searchTitle, candidates, context = {}) {
+        if (!Array.isArray(candidates) || candidates.length === 0) { return null; }
+        const parsedSearch = parseSearchKeyword(searchTitle || '');
+        const expectedSeason = Number.isFinite(Number(context.seasonNumber))
+            ? Number(context.seasonNumber)
+            : parsedSearch.season;
+        const hasExpectedSeason = expectedSeason !== null && expectedSeason !== undefined
+            && Number.isFinite(Number(expectedSeason));
+        const expectedEpisode = context.episode === 'movie' || context.episode === undefined
+            ? parsedSearch.episode
+            : Number(context.episode);
+        const expectedTitle = normalizeTitle(parsedSearch.title);
+        if (!expectedTitle && !context.trustExactHash) { return null; }
 
-        console.log(`[智能匹配] 搜索标题: "${searchTitle}", 候选数量: ${candidates.length}`);
-
-        // 解析搜索标题
-        const parsedSearch = parseSearchKeyword(searchTitle);
-        console.log(`[智能匹配] 解析搜索标题: ${JSON.stringify(parsedSearch)}`);
-
-        // 计算相似度得分
-        const scoredCandidates = candidates.map(candidate => {
-            const score = calculateMatchScore(parsedSearch.title, candidate);
-
-            // 季度和集数匹配加分
-            if (parsedSearch.season && candidate.animeTitle) {
-                const candidateParsed = parseSearchKeyword(candidate.animeTitle);
-                if (candidateParsed.season === parsedSearch.season) {
-                    score.total += 0.15; // 季度匹配加分
-                    console.log(`[智能匹配] 季度匹配加分: ${candidate.animeTitle}`);
-                }
+        const scoredCandidates = [];
+        candidates.forEach(candidate => {
+            if (!candidate || !candidate.animeTitle) { return; }
+            const type = String(candidate.type || '').toLowerCase();
+            if (context.mediaType === 'Movie' && type && type !== 'movie') { return; }
+            if (context.mediaType === 'Episode' && type) {
+                const allowedTypes = Number(expectedSeason) === 0
+                    ? ['tvseries', 'web', 'ova', 'tvspecial']
+                    : ['tvseries', 'web'];
+                if (!allowedTypes.includes(type)) { return; }
             }
 
-            // 集数匹配加分 (多种方式检测)
-            if (parsedSearch.episode) {
-                let episodeMatched = false;
-
-                // 方式1: 从episodeId末尾提取集数 (如181180001 -> 1)
-                if (candidate.episodeId) {
-                    const episodeFromId = parseInt(candidate.episodeId.toString().slice(-3));
-                    if (episodeFromId === parsedSearch.episode) {
-                        score.total += 0.25; // episodeId匹配加分更高
-                        episodeMatched = true;
-                        console.log(`[智能匹配] episodeId集数匹配加分: ${candidate.animeTitle} (${episodeFromId})`);
-                    }
-                }
-
-                // 方式2: 从episodeTitle提取集数
-                if (!episodeMatched && candidate.episodeTitle) {
-                    const episodeMatch = candidate.episodeTitle.match(/第?(\d+)[话集]/);
-                    if (episodeMatch && parseInt(episodeMatch[1]) === parsedSearch.episode) {
-                        score.total += 0.2; // episodeTitle匹配加分
-                        console.log(`[智能匹配] episodeTitle集数匹配加分: ${candidate.animeTitle} - ${candidate.episodeTitle}`);
-                    }
-                }
+            const parsedCandidate = parseSearchKeyword(candidate.animeTitle);
+            const hasCandidateSeason = parsedCandidate.season !== null && parsedCandidate.season !== undefined
+                && Number.isFinite(Number(parsedCandidate.season));
+            if (hasExpectedSeason && hasCandidateSeason
+                && Number(parsedCandidate.season) !== Number(expectedSeason)) {
+                return;
             }
 
-            console.log(`[智能匹配] "${candidate.animeTitle}" (${candidate.typeDescription}) - 得分: ${score.total.toFixed(2)}`);
-            return { ...candidate, score: score.total, scoreDetails: score };
+            const episodes = Array.isArray(candidate.episodes) && candidate.episodes.length
+                ? candidate.episodes
+                : (candidate.episodeId ? [candidate] : []);
+            let selectedEpisode = null;
+            if (context.trustExactHash && episodes.length === 1) {
+                selectedEpisode = episodes[0];
+            } else if (Number.isFinite(expectedEpisode)) {
+                const exactEpisodes = episodes.filter(item => extractEpisodeNumber(item) === expectedEpisode);
+                if (exactEpisodes.length === 1) {
+                    selectedEpisode = exactEpisodes[0];
+                } else if (context.episodeWasFiltered && episodes.length === 1
+                    && extractEpisodeNumber(episodes[0]) === null) {
+                    // /search/episodes 已由服务端按 episode 过滤；仅在返回唯一且标题无编号时接受。
+                    selectedEpisode = episodes[0];
+                } else {
+                    return;
+                }
+            } else if (context.mediaType === 'Movie' && episodes.length === 1) {
+                selectedEpisode = episodes[0];
+            } else {
+                return;
+            }
+
+            const normalizedCandidate = normalizeTitle(parsedCandidate.title);
+            if (!normalizedCandidate && !context.trustExactHash) { return; }
+            const providerSeasonConfirmed = context.mediaType === 'Movie'
+                || !hasExpectedSeason
+                || Number(expectedSeason) === 1
+                || (parsedSearch.season !== null
+                    && Number(parsedSearch.season) === Number(expectedSeason))
+                || (hasCandidateSeason
+                    && Number(parsedCandidate.season) === Number(expectedSeason));
+            const providerTrusted = !!context.providerIdFiltered
+                && candidates.length === 1
+                && providerSeasonConfirmed;
+            let score = context.trustExactHash || providerTrusted
+                ? 1
+                : calculateStringSimilarity(expectedTitle, normalizedCandidate);
+            if (!context.trustExactHash && !providerTrusted && expectedTitle === normalizedCandidate) { score = 1; }
+            if (expectedSeason && parsedCandidate.season === expectedSeason) { score += 0.08; }
+            if (context.animeId != null && context.animeId != -1 && candidate.animeId == context.animeId) {
+                score += 0.2;
+            }
+            scoredCandidates.push({
+                candidate: {
+                    ...candidate,
+                    episodes: [selectedEpisode],
+                },
+                score,
+                providerTrusted,
+            });
         });
 
-        // 按得分排序
         scoredCandidates.sort((a, b) => b.score - a.score);
-
-        // 选择得分最高的候选
-        const bestMatch = scoredCandidates[0];
-        if (bestMatch.score > 0.15) { // 进一步降低阈值，提高匹配成功率
-            console.log(`[智能匹配] 选择最佳匹配: "${bestMatch.animeTitle}" (得分: ${bestMatch.score.toFixed(2)})`);
-            return bestMatch;
+        if (scoredCandidates.length === 0
+            || (!scoredCandidates[0].providerTrusted
+                && scoredCandidates[0].score < (context.trustExactHash ? 1 : 0.78))) {
+            return null;
         }
+        if (scoredCandidates.length > 1
+            && scoredCandidates[0].candidate.animeId != scoredCandidates[1].candidate.animeId
+            && scoredCandidates[0].score - scoredCandidates[1].score < 0.06) {
+            console.warn('[智能匹配] 候选过于接近，拒绝自动选择，请手动确认');
+            return null;
+        }
+        console.log(`[智能匹配] 选择: "${scoredCandidates[0].candidate.animeTitle}" (得分: ${scoredCandidates[0].score.toFixed(2)})`);
+        return scoredCandidates[0].candidate;
+    }
 
-        console.log(`[智能匹配] 没有找到足够好的匹配 (最高得分: ${bestMatch.score.toFixed(2)})`);
+    function extractEpisodeNumber(episodeInfo) {
+        if (!episodeInfo) { return null; }
+        if (episodeInfo.episodeNumber !== undefined
+            && episodeInfo.episodeNumber !== null
+            && episodeInfo.episodeNumber !== '') {
+            const explicitNumber = Number(episodeInfo.episodeNumber);
+            if (Number.isFinite(explicitNumber)) { return explicitNumber; }
+        }
+        const title = String(episodeInfo.episodeTitle || '');
+        const patterns = [
+            /第\s*(\d+(?:\.\d+)?)\s*[话集回]/i,
+            /(?:^|\s)(?:EP?|Episode)\s*0*(\d+(?:\.\d+)?)(?:\s|$|[-:：.、])/i,
+            /^\s*0*(\d+(?:\.\d+)?)(?:\s|$|[-:：.、])/,
+            /\[\s*0*(\d+(?:\.\d+)?)\s*\]/,
+        ];
+        for (const pattern of patterns) {
+            const match = pattern.exec(title);
+            if (match) { return Number(match[1]); }
+        }
         return null;
     }
 
@@ -1257,20 +1750,24 @@
 
     // 标题标准化函数
     function normalizeTitle(title) {
-        return title
+        let normalized = String(title || '');
+        if (typeof normalized.normalize === 'function') {
+            normalized = normalized.normalize('NFKC');
+        }
+        return normalized
             .toLowerCase()
             .replace(/[：:]/g, '')
             .replace(/\s+/g, ' ')
-            .replace(/[^\w\s\u4e00-\u9fff]/g, '') // 保留中文、英文、数字和空格
+            .replace(/[^\w\s\u00c0-\u024f\u0400-\u04ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g, '')
             .trim();
     }
 
     // 解析搜索关键词，提取标题、季数和集数
     function parseSearchKeyword(keyword) {
-        keyword = keyword.trim();
+        keyword = String(keyword || '').trim();
 
         // 1. 优先匹配 SXXEXX 格式
-        const sePattern = /^(.+?)\s*S(\d{1,2})E(\d{1,4})$/i;
+        const sePattern = /^(.+?)\s*S(\d{1,2})E(\d{1,4})(?:\b|$)/i;
         const seMatch = sePattern.exec(keyword);
         if (seMatch) {
             return {
@@ -1295,6 +1792,13 @@
             { pattern: /^(.*?)\s*([Ⅰ-Ⅻ])$/,
               handler: (m) => {
                   const romanMap = {'Ⅰ': 1, 'Ⅱ': 2, 'Ⅲ': 3, 'Ⅳ': 4, 'Ⅴ': 5, 'Ⅵ': 6, 'Ⅶ': 7, 'Ⅷ': 8, 'Ⅸ': 9, 'Ⅹ': 10, 'Ⅺ': 11, 'Ⅻ': 12};
+                  return romanMap[m[2].toUpperCase()];
+              }
+            },
+            // ASCII 罗马数字 I-XII（例如 OVERLORD IV）
+            { pattern: /^(.*?)\s+(I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII)$/i,
+              handler: (m) => {
+                  const romanMap = {I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10, XI: 11, XII: 12};
                   return romanMap[m[2].toUpperCase()];
               }
             },
@@ -1377,12 +1881,14 @@
             .map(word => word.trim());
     }
 
-    async function fetchMatchApi(payload, prefix) {
-        const url = `${prefix}/match`;
+    async function fetchMatchApi(payload, prefix, signal) {
+        const apiPrefix = typeof prefix === 'string' && prefix.trim()
+            ? prefix.trim().replace(/\/$/, '')
+            : dandanplayApi.prefix.replace(/\/$/, '');
+        const url = `${apiPrefix}/match`;
         console.log(`[自动匹配] 尝试 match 接口`);
         try {
             const requestHeaders = {
-                'Accept-Encoding': 'gzip',
                 'Accept': 'application/json',
                 'Content-Type': 'application/json',
             };
@@ -1392,7 +1898,8 @@
             const response = await fetch(url, {
                 method: 'POST',
                 headers: requestHeaders,
-                body: requestBody
+                body: requestBody,
+                signal,
             });
 
             if (!response.ok) {
@@ -1411,106 +1918,81 @@
             }
             return matchResult;
         } catch (error) {
+            if (error && error.name === 'AbortError') { throw error; }
             console.warn(`[自动匹配] match 失败:`, error.message || error);
             return null;
         }
     }
 
-    async function calculateFileHash(streamUrl, fileSize) {
+    async function calculateFileHash(streamUrl, fileSize, signal) {
         if (!streamUrl || !fileSize) {
             console.warn('缺少 streamUrl 或 fileSize，无法计算哈希。');
             return null;
         }
 
-        console.log(`[Hash] 使用流媒体URL: ${streamUrl ? '已获取' : '未获取'}`);
-
-        if (!streamUrl.includes('api_key=')) {
-            console.warn('[Hash] 流媒体URL缺少api_key参数，可能导致认证失败');
-        }
-
-        const authHeaders = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            'Accept': '*/*',
-            'Accept-Encoding': 'identity'
-        };
-
-        const CHUNK_SIZE = 16 * 1024 * 1024; // 16MB
+        const CHUNK_SIZE = 16 * 1024 * 1024;
+        const targetLength = Math.min(Number(fileSize), CHUNK_SIZE);
+        if (!Number.isFinite(targetLength) || targetLength <= 0) { return null; }
         const spark = new SparkMD5.ArrayBuffer();
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const abortFromParent = () => { if (controller) { controller.abort(); } };
+        if (signal) {
+            if (signal.aborted) { throw createAbortError('文件哈希计算已取消'); }
+            if (controller && typeof signal.addEventListener === 'function') {
+                signal.addEventListener('abort', abortFromParent, { once: true });
+            }
+        }
+        const timeoutId = controller ? setTimeout(() => controller.abort(), 30000) : null;
 
         try {
-            if (fileSize < CHUNK_SIZE * 2) {
-                console.log(`[Hash] 文件大小 (${(fileSize / 1024 / 1024).toFixed(2)}MB) 小于32MB，将下载整个文件计算哈希。`);
+            const response = await fetch(streamUrl, {
+                headers: {
+                    'Accept': '*/*',
+                    'Range': `bytes=0-${targetLength - 1}`,
+                },
+                signal: controller ? controller.signal : signal,
+            });
+            if (!response.ok) {
+                throw new Error(`下载文件头部失败: ${response.status} ${response.statusText}`);
+            }
 
-                const response = await fetch(streamUrl, {
-                    headers: authHeaders,
-                    timeout: 30000
-                });
-
-                if (!response.ok) {
-                    throw new Error(`下载文件失败: ${response.status} ${response.statusText}`);
+            let received = 0;
+            if (response.body && typeof response.body.getReader === 'function') {
+                const reader = response.body.getReader();
+                while (received < targetLength) {
+                    const result = await reader.read();
+                    if (result.done) { break; }
+                    const remaining = targetLength - received;
+                    const chunk = result.value.byteLength > remaining
+                        ? result.value.subarray(0, remaining)
+                        : result.value;
+                    spark.append(chunk);
+                    received += chunk.byteLength;
                 }
-
-                console.log(`[Hash] 响应状态: ${response.status}, Content-Length: ${response.headers.get('content-length')}`);
-                const arrayBuffer = await response.arrayBuffer();
-                spark.append(arrayBuffer);
+                if (received >= targetLength) {
+                    try { await reader.cancel(); } catch (error) { /* response may already be closed */ }
+                }
             } else {
-                console.log(`[Hash] 文件大小 (${(fileSize / 1024 / 1024).toFixed(2)}MB)，将分块下载计算哈希。`);
-
-                console.log('[Hash] 正在下载文件头部 16MB...');
-                const headRequestHeaders = {
-                    ...authHeaders,
-                    'Range': `bytes=0-${CHUNK_SIZE - 1}`,
-                    'Accept-Ranges': 'bytes'
-                };
-
-                const headResponse = await fetch(streamUrl, {
-                    headers: headRequestHeaders,
-                    timeout: 30000
-                });
-
-                if (!headResponse.ok) {
-                    throw new Error(`下载文件头部失败: ${headResponse.status} ${headResponse.statusText}`);
-                }
-
-                console.log(`[Hash] 头部响应状态: ${headResponse.status}, Content-Range: ${headResponse.headers.get('content-range')}`);
-                const headBuffer = await headResponse.arrayBuffer();
-                spark.append(headBuffer);
-                console.log('[Hash] 文件头部下载完成。');
-
-                console.log('[Hash] 正在下载文件尾部 16MB...');
-                const tailRequestHeaders = {
-                    ...authHeaders,
-                    'Range': `bytes=${fileSize - CHUNK_SIZE}-${fileSize - 1}`,
-                    'Accept-Ranges': 'bytes'
-                };
-
-                const tailResponse = await fetch(streamUrl, {
-                    headers: tailRequestHeaders,
-                    timeout: 30000
-                });
-
-                if (!tailResponse.ok) {
-                    throw new Error(`下载文件尾部失败: ${tailResponse.status} ${tailResponse.statusText}`);
-                }
-
-                console.log(`[Hash] 尾部响应状态: ${tailResponse.status}, Content-Range: ${tailResponse.headers.get('content-range')}`);
-                const tailBuffer = await tailResponse.arrayBuffer();
-                spark.append(tailBuffer);
-                console.log('[Hash] 文件尾部下载完成。');
+                const buffer = await response.arrayBuffer();
+                const bytes = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, targetLength));
+                spark.append(bytes);
+                received = bytes.byteLength;
+            }
+            if (received < targetLength) {
+                throw new Error(`文件头部数据不完整: ${received}/${targetLength}`);
             }
             const hash = spark.end();
-            console.log(`[Hash] 文件哈希计算成功: ${hash}`);
-            console.log(`[Hash] 哈希值详情 - 长度: ${hash.length}, 值: ${hash}`);
+            console.log(`[Hash] 已计算文件前 ${(received / 1024 / 1024).toFixed(2)} MiB 的 MD5: ${hash}`);
             return hash;
         } catch (error) {
+            if (signal && signal.aborted) { throw error; }
             console.warn('[Hash] 文件哈希计算过程中发生错误:', error);
-            console.warn('[Hash] 错误详情:', {
-                message: error.message,
-                streamUrl: streamUrl,
-                fileSize: fileSize,
-                authHeaders: Object.keys(authHeaders)
-            });
             return null;
+        } finally {
+            if (timeoutId) { clearTimeout(timeoutId); }
+            if (signal && controller && typeof signal.removeEventListener === 'function') {
+                signal.removeEventListener('abort', abortFromParent);
+            }
         }
     }
 
@@ -1536,282 +2018,192 @@
         };
     }
 
-    async function searchEpisodes(itemInfoMap) {
-        const { _season_key, animeName, episodeName, episode, seriesOrMovieId, streamUrl, size, duration } = itemInfoMap;
+    async function searchEpisodes(itemInfoMap, signal) {
+        const { _season_key, animeName, episodeName, episode } = itemInfoMap;
         console.log(`[自动匹配] 标题名: ${episodeName}` + (episode ? `,章节过滤: ${episode}` : ''));
-        console.log(`[Debug] searchEpisodes调用 - streamUrl: ${streamUrl ? '已获取' : '未获取'}, size: ${size}, duration: ${duration}`);
+        const apiPriority = getApiPriority();
+        const apiConfigs = getApiConfigs();
+        const enabledApis = getEnabledApis(apiConfigs, apiPriority);
+        if (enabledApis.length === 0) { return null; }
 
-        // 读取用户定义的API优先级
-        const apiPriority = lsGetItem(lsKeys.apiPriority.id);
-        const apiConfigs = {
-            official: { name: '官方API', prefix: corsProxy + 'https://api.dandanplay.net/api/v2', enabled: lsGetItem(lsKeys.useOfficialApi.id) },
-            custom: { name: '自定义API', prefix: lsGetItem(lsKeys.customApiPrefix.id), enabled: lsGetItem(lsKeys.useCustomApi.id) }
-        };
-
-        // 尝试哈希匹配(含 /match 调用)
-        const hashMatchResult = await tryMatchByHash(episodeName, streamUrl, size, duration, apiConfigs, apiPriority);
-        if (hashMatchResult) {
-            return hashMatchResult;
+        // 用户手动修正过的季度/偏移映射是最强的本地证据。
+        const cachedSeason = await lsSeasonSearchEpisodes(
+            _season_key, episode, apiConfigs, apiPriority, itemInfoMap, signal
+        );
+        if (cachedSeason) {
+            return {
+                animeOriginalTitle: itemInfoMap.animeOriginalTitle || '',
+                animaInfo: cachedSeason.animaInfo,
+                bgmEpisodeIndex: cachedSeason.newEpisode - 1,
+                apiPrefix: cachedSeason.apiPrefix,
+                apiName: cachedSeason.apiName,
+            };
         }
 
-        for (const apiKey of apiPriority) {
-            const config = apiConfigs[apiKey];
-            if (!config || !config.enabled || (apiKey === 'custom' && !config.prefix)) {
-                continue;
-            }
+        const hashMatchResult = await tryMatchByHash(itemInfoMap, apiConfigs, apiPriority, signal);
+        if (hashMatchResult) { return hashMatchResult; }
 
-            // 尝试 /search/episodes 接口 (带集数)
-            let searchTitle = episodeName;
-            let searchEpisode = episode;
-
-            if (apiKey === 'official') {
-                const parsed = parseAnimeName(episodeName);
-                if (parsed.season !== null) {
-                    searchTitle = parsed.season === 1 ? parsed.title : `${parsed.title} 第${parsed.season}季`;
-                    searchEpisode = parsed.episode;
-                    console.log(`[自动匹配][官方API优化] 格式化搜索: 标题='${searchTitle}', 集数=${searchEpisode}`);
+        const titleVariants = Array.isArray(itemInfoMap.titleVariants)
+            ? itemInfoMap.titleVariants.slice()
+            : [episodeName, animeName];
+        const seenTitles = new Set();
+        for (const entry of enabledApis) {
+            for (const rawTitle of titleVariants) {
+                if (!rawTitle) { continue; }
+                const parsed = parseSearchKeyword(rawTitle);
+                let searchTitle = rawTitle;
+                let searchEpisode = episode === 'movie' ? null : Number(episode);
+                if (entry.apiKey === 'official' && parsed.season) {
+                    searchTitle = parsed.season === 1
+                        ? parsed.title
+                        : `${parsed.title} 第${parsed.season}季`;
+                    if (parsed.episode) { searchEpisode = parsed.episode; }
                 }
-            }
-            console.log(`[自动匹配][${config.name}] 尝试 /search/episodes 接口, 标题名: ${searchTitle}, 集数: ${searchEpisode}`);
-            let searchAnimaInfo = await fetchSearchEpisodes(searchTitle, searchEpisode, config.prefix);
-            if (searchAnimaInfo && searchAnimaInfo.animes.length > 0) {
-                console.log(`[${config.name}] 带集数搜索成功`);
-                return { animaInfo: searchAnimaInfo, apiPrefix: config.prefix };
-            }
-
-            // 尝试 /search/episodes 接口 (不带集数)
-            console.log(`[${config.name}] 带集数搜索失败，尝试不带集数...`);
-            searchAnimaInfo = await fetchSearchEpisodes(episodeName, null, config.prefix);
-            if (searchAnimaInfo && searchAnimaInfo.animes.length > 0) {
-                console.log(`[${config.name}] 不带集数搜索成功`);
-                return { animaInfo: searchAnimaInfo, apiPrefix: config.prefix };
-            }
-        }
-
-        // 使用缓存中的剧集标题与集偏移量进行匹配
-        let animaRes = await lsSeasonSearchEpisodes(_season_key, episode);
-        if (animaRes) {
-            const bgmEpisodeIndex = animaRes.newEpisode - 1;
-            if (animaRes.animaInfo && animaRes.animaInfo.animes.length > 0) {
-                return { animeOriginalTitle: '', animaInfo: animaRes.animaInfo, bgmEpisodeIndex };
-            }
-        }
-
-        // 默认匹配方式
-        const currentPriority = apiPriority === 'custom' && apiConfigs.custom.enabled && apiConfigs.custom.prefix?.trim()
-            ? 'custom'
-            : 'official';
-        const selectedApiConfig = (apiConfigs[currentPriority].enabled && apiConfigs[currentPriority].prefix?.trim())
-            ? apiConfigs[currentPriority]
-            : apiConfigs.custom;
-        const animaInfo = await fetchSearchEpisodes(animeName, episode, selectedApiConfig.prefix);
-        if (animaInfo && animaInfo.animes.length > 0) {
-            return { animeOriginalTitle: '', animaInfo };
-        }
-
-        const res = await autoFailback(animeName, episode, seriesOrMovieId);
-        if (res) {
-            return res;
-        }
-    }
-
-    async function tryMatchByHash(animeName, streamUrl, size, duration, apiConfigs, apiPriority) {
-        const matchPayload = {
-            fileName: animeName,
-            fileHash: 'a1b2c3d4e5f67890abcd1234ef567890', // 默认假哈希
-            fileSize: size || 0,
-            videoDuration: Math.floor(duration || 0),
-            matchMode: "hashAndFileName"
-        };
-
-        // 仅在有文件路径时才计算哈希值
-        if (streamUrl && size > 0) {
-            console.log(`准备通过播放链接计算文件哈希`);
-            matchPayload.fileHash = await calculateFileHash(streamUrl, size);
-            if (matchPayload.fileHash) {
-                console.log(`文件哈希计算完成: ${matchPayload.fileHash}`);
-            } else {
-                console.warn('[Hash] 文件哈希计算失败，将使用假哈希值进行匹配。');
-                // matchPayload.fileHash = 'a1b2c3d4e5f67890abcd1234ef567890';
-            }
-        } else {
-            console.warn('未找到播放链接或文件大小，将使用假哈希值进行匹配。');
-            // matchPayload.fileHash = 'a1b2c3d4e5f67890abcd1234ef567890';
-        }
-
-        // 尝试 /match 接口（按优先级）
-        for (const apiKey of apiPriority) {
-            const config = apiConfigs[apiKey];
-            if (!config || !config.enabled || (apiKey === 'custom' && !config.prefix)) {
-                continue;
-            }
-
-            console.log(`[自动匹配] 尝试 ${config.name} /match 接口, 请求体:`, {...matchPayload, fileHash: matchPayload.fileHash ? '...' : null});
-            const matchResult = await fetchMatchApi(matchPayload, config.prefix);
-            if (matchResult && matchResult.isMatched && matchResult.animes && matchResult.animes.length > 0) {
-                console.log(`${config.name} /match 接口直接匹配成功，将直接使用返回的 episodeId`);
-                const match = matchResult.animes[0];
+                const queryKey = `${entry.apiKey}|${normalizeTitle(searchTitle)}|${searchEpisode}`;
+                if (seenTitles.has(queryKey)) { continue; }
+                seenTitles.add(queryKey);
+                const animaInfo = await fetchSearchEpisodes(
+                    searchTitle,
+                    searchEpisode,
+                    entry.config.prefix,
+                    entry.apiKey === 'official' ? itemInfoMap.tmdbId : null,
+                    signal
+                );
+                const candidates = animaInfo && animaInfo.animes;
+                const selectedAnime = selectBestMatch(searchTitle, candidates, {
+                    seasonNumber: itemInfoMap.seasonNumber,
+                    episode: episode === 'movie' ? 'movie' : searchEpisode,
+                    mediaType: itemInfoMap.mediaType,
+                    animeId: itemInfoMap.animeId,
+                    episodeWasFiltered: searchEpisode !== null && Number.isFinite(Number(searchEpisode)),
+                    providerIdFiltered: entry.apiKey === 'official'
+                        && !!itemInfoMap.tmdbId
+                        && Array.isArray(candidates)
+                        && candidates.length === 1,
+                });
+                if (!selectedAnime) { continue; }
                 return {
-                    directMatch: true,
-                    apiPrefix: config.prefix,
-                    apiName: config.name,
-                    episodeInfo: {
-                        ...match,
-                        episodes: [{ episodeId: match.episodeId, episodeTitle: match.episodeTitle }],
-                        imageUrl: match.imageUrl
-                    }
+                    animeOriginalTitle: itemInfoMap.animeOriginalTitle || '',
+                    animaInfo: { animes: [selectedAnime] },
+                    apiPrefix: entry.config.prefix,
+                    apiName: entry.config.name,
                 };
             }
-
-            // 如果 /match 接口返回了候选列表但没有直接匹配，尝试智能选择
-            if (matchResult && !matchResult.isMatched && matchResult.animes && matchResult.animes.length > 0) {
-                console.log(`[${config.name}] /match 接口返回候选列表，尝试智能匹配...`);
-                const bestMatch = selectBestMatch(animeName, matchResult.animes);
-                if (bestMatch) {
-                    console.log(`[${config.name}] 智能匹配选择:`, bestMatch.animeTitle);
-                    return {
-                        directMatch: true,
-                        apiPrefix: config.prefix,
-                        apiName: config.name,
-                        episodeInfo: {
-                            ...bestMatch,
-                            episodes: [{ episodeId: bestMatch.episodeId, episodeTitle: bestMatch.episodeTitle }],
-                            imageUrl: bestMatch.imageUrl
-                        }
-                    };
-                }
-            }
         }
-
         return null;
     }
 
-    async function getEpisodeInfo(is_auto = true) {
-        const itemInfoMap = await getMapByEmbyItemInfo();
-        if (!itemInfoMap) { return null; }
-        const { _episode_key, animeId, episode, seriesOrMovieId } = itemInfoMap;
-
-        // 下一集/上一集推理逻辑
-        const previous_info = window.ede.previous_episode_info;
-        if (is_auto && previous_info && previous_info.episodeId && previous_info.seriesOrMovieId === seriesOrMovieId) {
-            const previousEpisodeIndex = previous_info.episodeIndex; // 0-based
-            const currentEpisodeNumber = episode; // 1-based
-            const previousEpisodeId = parseInt(previous_info.episodeId, 10);
-
-            let predictedEpisodeId = null;
-            let direction = '';
-
-            // 播放下一集 (e.g., from ep1(index 0) to ep2(number 2))
-            if (currentEpisodeNumber === previousEpisodeIndex + 2) {
-                predictedEpisodeId = previousEpisodeId + 1;
-                direction = '下一集';
-            }
-            // 播放上一集 (e.g., from ep2(index 1) to ep1(number 1))
-            else if (currentEpisodeNumber === previousEpisodeIndex) {
-                predictedEpisodeId = previousEpisodeId - 1;
-                direction = '上一集';
-            }
-
-            if (predictedEpisodeId) {
-                console.log(`[推理匹配] 检测到播放'${direction}'，尝试使用推断的 episodeId: ${predictedEpisodeId}`);
-                const comments = await fetchComment(predictedEpisodeId);
-                if (comments && comments.length > 0) {
-                    console.log(`[推理匹配] 成功！使用 episodeId: ${predictedEpisodeId}`);
-                    const predictedEpisodeInfo = {
-                        ...itemInfoMap,
-                        episodeId: predictedEpisodeId,
-                        episodeTitle: `第 ${currentEpisodeNumber} 集 (推断)`,
-                        animeId: previous_info.animeId,
-                        animeTitle: previous_info.animeTitle,
-                        imageUrl: previous_info.imageUrl,
-                        seriesOrMovieId: seriesOrMovieId,
-                        episodeIndex: currentEpisodeNumber - 1,
-                    };
-                    // 不写入缓存，因为这只是一个快速的推断
-                    return predictedEpisodeInfo;
-                } else {
-                    console.log(`[推理匹配] 失败，episodeId: ${predictedEpisodeId} 无弹幕，回退到常规匹配。`);
-                }
-            }
-        }
-
-        // 修正缓存键，区分官方和自定义API
-        const useOfficialApi = lsGetItem(lsKeys.useOfficialApi.id);
-        const useCustomApi = lsGetItem(lsKeys.useCustomApi.id);
-        const apiPriority = lsGetItem(lsKeys.apiPriority.id);
-        const enabledApis = apiPriority.filter(apiKey => {
-            if (apiKey === 'official') return useOfficialApi;
-            if (apiKey === 'custom') return useCustomApi;
-            return false;
-        });
-        const unique_episode_key = lsLocalKeys.apiPrefix + `${enabledApis.join('_')}_` + _episode_key;
-        if (is_auto && window.localStorage.getItem(unique_episode_key)) {
-            return JSON.parse(window.localStorage.getItem(unique_episode_key));
-        }
-
-        const res = await searchEpisodes(itemInfoMap);
-
-        const useOfficial = lsGetItem(lsKeys.useOfficialApi.id);
-        const useCustom = lsGetItem(lsKeys.useCustomApi.id);
-        if (!useOfficial && !useCustom) {
+    async function tryMatchByHash(itemInfoMap, apiConfigs, apiPriority, signal) {
+        const { fileName, streamUrl, size, duration } = itemInfoMap;
+        if (!streamUrl || !size) {
+            console.warn('[Hash] 缺少播放链接或文件大小，跳过 /match，禁止使用伪哈希。');
             return null;
         }
+        const fileHash = await calculateFileHash(streamUrl, size, signal);
+        if (!fileHash) { return null; }
+        const matchPayload = {
+            fileName,
+            fileHash,
+            fileSize: Number(size) || 0,
+            videoDuration: Math.floor(duration || 0),
+            matchMode: 'hashAndFileName',
+        };
+
+        for (const entry of getEnabledApis(apiConfigs, apiPriority)) {
+            const matchResult = await fetchMatchApi(matchPayload, entry.config.prefix, signal);
+            const selectedAnime = selectBestMatch(
+                itemInfoMap.episodeName || itemInfoMap.animeName,
+                matchResult && matchResult.animes,
+                {
+                    seasonNumber: itemInfoMap.seasonNumber,
+                    episode: itemInfoMap.episode,
+                    mediaType: itemInfoMap.mediaType,
+                    animeId: itemInfoMap.animeId,
+                    trustExactHash: !!(matchResult && matchResult.isMatched),
+                }
+            );
+            if (!selectedAnime) { continue; }
+            const selectedEpisode = selectedAnime.episodes[0];
+            return {
+                directMatch: true,
+                apiPrefix: entry.config.prefix,
+                apiName: entry.config.name,
+                episodeInfo: {
+                    ...selectedAnime,
+                    episodeId: selectedEpisode.episodeId,
+                    episodeTitle: selectedEpisode.episodeTitle,
+                },
+            };
+        }
+        return null;
+    }
+
+    async function getEpisodeInfo(is_auto = true, signal, expectedItemId) {
+        const itemInfoMap = await getMapByEmbyItemInfo(expectedItemId);
+        if (!itemInfoMap) { return null; }
+        const { _episode_key, episode, seriesOrMovieId } = itemInfoMap;
+        const unique_episode_key = getEpisodeCacheKey(_episode_key);
+        if (is_auto) {
+            const cached = window.localStorage.getItem(unique_episode_key);
+            if (cached) {
+                try { return JSON.parse(cached); } catch (error) { console.warn('章节缓存损坏，重新匹配:', error); }
+            }
+        }
+        if (getEnabledApis().length === 0) { return null; }
+
+        const res = await searchEpisodes(itemInfoMap, signal);
         if (!res) {
             console.log(`弹弹 Play 章节匹配失败`);
-            // 播放界面右下角添加弹幕信息
             appendvideoOsdDanmakuInfo();
-            // toastByDanmaku('弹弹 Play 章节匹配失败', 'error');
             return null;
         }
 
-        // 处理 directMatch 的情况
         if (res.directMatch && res.episodeInfo) {
-            console.log(`使用 /match 接口直接匹配的结果`);
             const episodeIndex = isNaN(episode) ? 0 : episode - 1;
             const episodeInfo = {
+                itemId: itemInfoMap.itemId,
                 episodeId: res.episodeInfo.episodeId,
                 episodeTitle: res.episodeInfo.episodeTitle,
                 episodeIndex,
                 bgmEpisodeIndex: episodeIndex,
                 animeId: res.episodeInfo.animeId,
                 animeTitle: res.episodeInfo.animeTitle,
-                animeOriginalTitle: '',
+                animeOriginalTitle: itemInfoMap.animeOriginalTitle || '',
                 imageUrl: res.episodeInfo.imageUrl,
                 apiName: res.apiName,
                 apiPrefix: res.apiPrefix,
                 seriesOrMovieId: seriesOrMovieId,
+                seasonId: itemInfoMap.seasonId,
             };
             window.localStorage.setItem(unique_episode_key, JSON.stringify(episodeInfo));
             return episodeInfo;
         }
 
-        // 处理传统搜索结果
-        if (!res.animaInfo || res.animaInfo.animes.length === 0) {
+        const animes = res.animaInfo && res.animaInfo.animes;
+        if (!Array.isArray(animes) || animes.length !== 1
+            || !Array.isArray(animes[0].episodes) || animes[0].episodes.length !== 1) {
             console.log(`弹弹 Play 章节匹配失败`);
             appendvideoOsdDanmakuInfo();
             return null;
         }
 
-        const { animeOriginalTitle, animaInfo } = res;
-        let selectAnime_id = 1;
-        if (animeId != -1) {
-            for (let index = 0; index < animaInfo.animes.length; index++) {
-                if (animaInfo.animes[index].animeId == animeId) {
-                    selectAnime_id = index + 1;
-                }
-            }
-        }
-        selectAnime_id = parseInt(selectAnime_id) - 1;
+        const selectedAnime = animes[0];
+        const selectedEpisode = selectedAnime.episodes[0];
         const episodeIndex = isNaN(episode) ? 0 : episode - 1;
         const episodeInfo = {
-            episodeId: animaInfo.animes[selectAnime_id].episodes[0].episodeId,
-            episodeTitle: animaInfo.animes[selectAnime_id].episodes[0].episodeTitle,
+            itemId: itemInfoMap.itemId,
+            episodeId: selectedEpisode.episodeId,
+            episodeTitle: selectedEpisode.episodeTitle,
             episodeIndex,
-            bgmEpisodeIndex: res.bgmEpisodeIndex ? res.bgmEpisodeIndex : episodeIndex,
-            animeId: animaInfo.animes[selectAnime_id].animeId,
-            animeTitle: animaInfo.animes[selectAnime_id].animeTitle,
-            animeOriginalTitle,
+            bgmEpisodeIndex: res.bgmEpisodeIndex !== undefined ? res.bgmEpisodeIndex : episodeIndex,
+            animeId: selectedAnime.animeId,
+            animeTitle: selectedAnime.animeTitle,
+            animeOriginalTitle: res.animeOriginalTitle || itemInfoMap.animeOriginalTitle || '',
+            imageUrl: selectedAnime.imageUrl,
+            apiName: res.apiName,
+            apiPrefix: res.apiPrefix,
             seriesOrMovieId: seriesOrMovieId,
+            seasonId: itemInfoMap.seasonId,
         };
         localStorage.setItem(unique_episode_key, JSON.stringify(episodeInfo));
         return episodeInfo;
@@ -1819,11 +2211,11 @@
 
     // copy from https://github.com/Izumiko/jellyfin-danmaku/blob/74598c7bcb388f1288d6f7c7b03103e31af248ef/ede.js#L1069
     // thanks for Izumiko
-    async function getCommentsByPluginApi(mediaServerItemId) {
+    async function getCommentsByPluginApi(mediaServerItemId, signal) {
         // const path = window.location.pathname.replace(/\/web\/(index\.html)?/, '/api/danmu/');
         // const url = window.location.origin + path + jellyfinItemId + '/raw';
         const url = `${ApiClient.serverAddress()}/api/danmu/${mediaServerItemId}/raw?X-Emby-Token=${ApiClient.accessToken()}`;
-        const response = await fetch(url);
+        const response = await fetch(url, { signal: signal });
         if (!response.ok) {
             return null;
         }
@@ -1869,34 +2261,174 @@
         }
     }
 
-    async function createDanmaku(comments) {
-        if (!comments) { return; }
-        if (window.ede.danmaku != null) {
-            window.ede.danmaku.destroy();
-            window.ede.danmaku = null;
+    function createAbortError(message) {
+        const error = new Error(message || '操作已取消');
+        error.name = 'AbortError';
+        return error;
+    }
+
+    function isAbortError(error) {
+        return !!error && (error.name === 'AbortError' || error.code === 20);
+    }
+
+    function removeAllById(id) {
+        Array.from(document.querySelectorAll(`#${id}`)).forEach(element => element.remove());
+    }
+
+    function destroyDanmakuVisuals(resetComments = false) {
+        const ede = window.ede;
+        if (!ede) { return; }
+        if (ede.ob) {
+            ede.ob.disconnect();
+            ede.ob = null;
         }
-        window.ede.commentsOriginal = comments;
+        if (ede.danmaku) {
+            try {
+                if (typeof ede.danmaku.destroy === 'function') {
+                    ede.danmaku.destroy();
+                } else if (typeof ede.danmaku.clear === 'function') {
+                    ede.danmaku.clear();
+                }
+            } catch (error) {
+                console.warn('销毁弹幕实例失败:', error);
+            }
+            ede.danmaku = null;
+        }
+        removeAllById(eleIds.danmakuWrapper);
+        removeAllById(eleIds.progressBarLineChart);
+        removeAllById(eleIds.videoOsdDanmakuTitle);
+        if (ede.styledMedia) {
+            ede.styledMedia.style.position = ede.originalMediaPosition || '';
+            ede.styledMedia = null;
+            ede.originalMediaPosition = '';
+        }
+        if (resetComments) {
+            ede.commentsOriginal = [];
+            ede.commentsParsed = [];
+        }
+    }
+
+    function abortCurrentLoadController() {
+        const ede = window.ede;
+        if (ede && ede.loadController) {
+            try { ede.loadController.abort(); } catch (error) { console.warn(error); }
+            ede.loadController = null;
+        }
+    }
+
+    function cancelActiveLoad() {
+        const ede = window.ede;
+        if (!ede) { return; }
+        abortCurrentLoadController();
+        ede.loadGeneration += 1;
+        ede.loading = false;
+        cancelWaiters('render');
+    }
+
+    function beginLoadContext(loadType, itemId, media, loading = true) {
+        const ede = window.ede;
+        abortCurrentLoadController();
+        cancelWaiters('render');
+        const generation = ++ede.loadGeneration;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const targetItemId = itemId || ede.itemId || '';
+        ede.loadController = controller;
+        ede.activeLoadItemId = targetItemId;
+        if (targetItemId) { ede.itemId = targetItemId; }
+        ede.loading = loading;
+        destroyDanmakuVisuals(true);
+        return {
+            generation: generation,
+            controller: controller,
+            signal: controller ? controller.signal : undefined,
+            itemId: targetItemId,
+            media: media,
+            loadType: loadType,
+        };
+    }
+
+    function beginRenderContext(itemId, media) {
+        const ede = window.ede;
+        abortCurrentLoadController();
+        cancelWaiters('render');
+        const generation = ++ede.loadGeneration;
+        const targetItemId = itemId || ede.itemId || '';
+        ede.activeLoadItemId = targetItemId;
+        if (targetItemId) { ede.itemId = targetItemId; }
+        ede.loading = false;
+        destroyDanmakuVisuals(true);
+        return {
+            generation: generation,
+            controller: null,
+            signal: undefined,
+            itemId: targetItemId,
+            media: media,
+            loadType: 'render',
+        };
+    }
+
+    function isLoadContextCurrent(context, checkMedia = false) {
+        const ede = window.ede;
+        if (!ede || !context || ede.loadGeneration !== context.generation) { return false; }
+        if (context.signal && context.signal.aborted) { return false; }
+        if (context.itemId && ede.activeLoadItemId && context.itemId !== ede.activeLoadItemId) { return false; }
+        if (checkMedia && context.media && getActiveMedia() !== context.media) { return false; }
+        return true;
+    }
+
+    function assertLoadContext(context, checkMedia = false) {
+        if (!isLoadContextCurrent(context, checkMedia)) {
+            throw createAbortError('忽略已经过期的弹幕加载结果');
+        }
+    }
+
+    function updateLoadContextItem(context, actualItemId) {
+        assertLoadContext(context);
+        if (context.itemId && actualItemId && context.itemId !== actualItemId) {
+            window.ede.itemId = context.itemId;
+            throw createAbortError(`播放项目已变化: ${actualItemId} -> ${context.itemId}`);
+        }
+        if (!context.itemId && actualItemId) {
+            context.itemId = actualItemId;
+            window.ede.activeLoadItemId = actualItemId;
+        }
+        if (context.itemId) { window.ede.itemId = context.itemId; }
+    }
+
+    async function createDanmaku(comments, loadContext) {
+        let context = loadContext;
+        if (!context) {
+            context = beginRenderContext(window.ede.itemId, getActiveMedia());
+        }
+        if (!Array.isArray(comments)) {
+            assertLoadContext(context);
+            destroyDanmakuVisuals(true);
+            return false;
+        }
         const commentsParsed = danmakuParser(comments);
-        window.ede.commentsParsed = commentsParsed;
-        let _comments = danmakuFilter(commentsParsed);
+        const _comments = await danmakuFilter(commentsParsed, context);
+        assertLoadContext(context, true);
         console.log('[加载]弹幕成功: ' + _comments.length);
 
-        const _media = document.querySelector(mediaQueryStr);
+        const _media = context.media;
         if (!_media) {
-            // this only working on quickDebug
-            if (!window.ede.danmaku) {
-                window.ede.danmaku = { comments: _comments, };
-            }
-            // 设置弹窗内的弹幕信息
-            buildCurrentDanmakuInfo(currentDanmakuInfoContainerId);
             throw new Error('用户已退出视频播放');
         }
-        if (!isVersionOld) { _media.style.position = 'absolute'; }
-        // from https://github.com/Izumiko/jellyfin-danmaku/blob/jellyfin/ede.js#L1104
+        const _container = await waitForElement(mediaContainerQueryStr, null, 10000, check_interval, 'render');
+        assertLoadContext(context, true);
+
+        // 从最后一个 await 开始同步替换实例，避免并发 create 留下无引用的孤儿实例。
+        destroyDanmakuVisuals(false);
+        assertLoadContext(context, true);
+        window.ede.commentsOriginal = comments;
+        window.ede.commentsParsed = commentsParsed;
+        if (!isVersionOld) {
+            window.ede.styledMedia = _media;
+            window.ede.originalMediaPosition = _media.style.position;
+            _media.style.position = 'absolute';
+        }
         const wrapperTop = 0; // 播放器 UI 顶部阴影
-        let wrapper = getById(eleIds.danmakuWrapper);
-        wrapper && wrapper.remove();
-        wrapper = document.createElement('div');
+        const wrapper = document.createElement('div');
         wrapper.id = eleIds.danmakuWrapper;
         wrapper.style.position = 'fixed';
         wrapper.style.width = '100%';
@@ -1905,35 +2437,42 @@
         // wrapper.style.opacity = lsGetItem(lsKeys.fontOpacity.id); // 弹幕整体透明度
         wrapper.style.top = wrapperTop + 'px';
         wrapper.style.pointerEvents = 'none';
-        // const _container = document.querySelector(mediaContainerQueryStr);
-        const _container = await waitForElement(mediaContainerQueryStr);
         _container.prepend(wrapper);
-        let _speed = 144 * lsGetItem(lsKeys.speed.id);
-        window.ede.danmaku = new Danmaku({
-            container: wrapper,
-            media: _media,
-            comments: _comments,
-            engine: lsGetItem(lsKeys.engine.id),
-            speed: _speed,
-        });
-        lsGetItem(lsKeys.switch.id) ? window.ede.danmaku.show() : window.ede.danmaku.hide();
-        if (window.ede.ob) {
-            window.ede.ob.disconnect();
+        const _speed = 144 * lsGetItem(lsKeys.speed.id);
+        let danmaku;
+        try {
+            danmaku = new Danmaku({
+                container: wrapper,
+                media: _media,
+                comments: _comments,
+                engine: lsGetItem(lsKeys.engine.id),
+                speed: _speed,
+            });
+        } catch (error) {
+            wrapper.remove();
+            throw error;
         }
+        window.ede.danmaku = danmaku;
+        lsGetItem(lsKeys.switch.id) ? danmaku.show() : danmaku.hide();
+        let resizeQueued = false;
         window.ede.ob = new ResizeObserver(() => {
-            if (window.ede.danmaku) {
-                console.log('Resizing');
-                window.ede.danmaku.resize();
+            if (resizeQueued || window.ede.danmaku !== danmaku) { return; }
+            resizeQueued = true;
+            const schedule = window.requestAnimationFrame || ((callback) => setTimeout(callback, 16));
+            schedule(() => {
+                resizeQueued = false;
+                if (window.ede.danmaku !== danmaku) { return; }
+                danmaku.resize();
                 if (lsGetItem(lsKeys.osdLineChartEnable.id)) {
                     buildProgressBarChart(20);
                 }
-            }
+            });
         });
         window.ede.ob.observe(_container);
         // 自定义的 initH5VideoAdapter 下,解决暂停时暂停的弹幕再次加载会自动恢复问题
-        if (_media.id) {
+        if (_media.id === eleIds.h5VideoAdapter) {
             require(['playbackManager'], (playbackManager) => {
-                if (playbackManager.getCurrentPlayer()
+                if (isLoadContextCurrent(context, true) && playbackManager.getCurrentPlayer()
                     && playbackManager.getPlayerState().PlayState.IsPaused
                 ) {
                     _media.dispatchEvent(new Event('pause'));
@@ -1948,6 +2487,7 @@
         if (lsGetItem(lsKeys.osdLineChartEnable.id)) {
             buildProgressBarChart(20);
         }
+        return true;
     }
 
     function buildProgressBarChart(chartHeightNum) {
@@ -1972,21 +2512,31 @@
         bulletChartCanvas.height = chartHeightNum;
         bulletChartCanvas.style.position = 'absolute';
         bulletChartCanvas.style.top = OS.isEmbyNoisyX() ? '-24px' : '-21px';
+        bulletChartCanvas.style.pointerEvents = 'none';
         container.prepend(bulletChartCanvas);
         const ctx = bulletChartCanvas.getContext('2d');
         // 计算每个时间点的弹幕数量
-        const maxTime = Math.max(...comments.map(c => c.time));
-        const timeStep = lsGetItem(lsKeys.osdLineChartTime.id);
-        const timeCounts = Array.from({ length: Math.ceil(maxTime / timeStep) }, () => 0);
+        const maxTime = comments.reduce((max, comment) => Math.max(max, Number(comment.time) || 0), 0);
+        const configuredTimeStep = Number(lsGetItem(lsKeys.osdLineChartTime.id));
+        const baseTimeStep = Number.isFinite(configuredTimeStep) && configuredTimeStep > 0 ? configuredTimeStep : 5;
+        const activeMedia = getActiveMedia();
+        const mediaDuration = Number(activeMedia && activeMedia.duration);
+        const durationLimit = Number.isFinite(mediaDuration) && mediaDuration > 0 ? mediaDuration : 24 * 60 * 60;
+        const safeMaxTime = Math.min(maxTime, durationLimit);
+        const desiredBucketCount = Math.max(1, Math.ceil(safeMaxTime / baseTimeStep));
+        const bucketCount = Math.min(10000, desiredBucketCount);
+        const timeStep = desiredBucketCount > bucketCount && safeMaxTime > 0
+            ? safeMaxTime / bucketCount : baseTimeStep;
+        const timeCounts = Array.from({ length: bucketCount }, () => 0);
         comments.forEach(c => {
             const index = Math.floor(c.time / timeStep);
-            if (index < timeCounts.length) {
+            if (index >= 0 && index < timeCounts.length) {
                 timeCounts[index]++;
             }
         });
         function drawLineChart(data) {
             ctx.clearRect(0, 0, progressBarWidth, chartHeightNum);
-            const maxY = Math.max(...data);
+            const maxY = data.reduce((max, value) => Math.max(max, value), 0) || 1;
             const scale = chartHeightNum / maxY; // 用于拉长 y 轴间距
             ctx.beginPath();
             ctx.moveTo(0, chartHeightNum - data[0] * scale);
@@ -2003,142 +2553,114 @@
         console.log('已重绘进度条弹幕数量折线图');
     }
 
-    function loadDanmaku(loadType = LOAD_TYPE.CHECK) {
-        const _media = document.querySelector(mediaQueryStr);
+    async function loadDanmaku(loadType = LOAD_TYPE.CHECK, requestedItemId = '') {
+        const _media = getActiveMedia();
         if (!_media) {
-            return console.warn('用户已退出视频播放,停止加载弹幕');
+            destroyDanmakuVisuals(true);
+            console.warn('用户已退出视频播放,停止加载弹幕');
+            return false;
         }
-        if (window.ede.loading) {
-            console.log('正在重新加载');
-            return;
-        }
-        window.ede.loading = true;
-        if (lsGetItem(lsKeys.useFetchPluginXml.id)) {
-            // if (lsGetItem(lsKeys.refreshPluginXml.id)) {
-            //     refreshPluginXml(window.ede.itemId).catch((error) => {
-            //         console.error(error);
-            //     });
-            // }
-            getMapByEmbyItemInfo().then((itemInfoMap) => {
-                getCommentsByPluginApi(window.ede.itemId)
-                .then((comments) => {
-                    if (comments && comments.length > 0) {
-                        return createDanmaku(comments).then(() => {
-                            console.log(lsKeys.useFetchPluginXml.name + ':就位');
-                        }).then(() => {
-                            window.ede.loading = false;
-                            const danmakuCtrEle = getById(eleIds.danmakuCtr);
-                            if (danmakuCtrEle && danmakuCtrEle.style.opacity !== '1') {
-                                danmakuCtrEle.style.opacity = '1';
-                            }
-                            const videoOsdDanmakuTitle = getById(eleIds.videoOsdDanmakuTitle);
-                            if (videoOsdDanmakuTitle && videoOsdDanmakuTitle.innerText.includes('未匹配')) {
-                                videoOsdDanmakuTitle.innerText = `弹幕：${lsKeys.useFetchPluginXml.name} - ${comments.length}条`;
-                            }
-                        }).catch((error) => {
-                            console.error(error);
-                            console.error('useFetchPluginXml createDanmaku error');
-                        });
-                    }
-                    throw new Error(lsKeys.useFetchPluginXml.name + '失败,尝试在线加载');
-                })
-                .catch((error) => {
-                    console.error(error);
-                    return loadOnlineDanmaku(loadType);
-                });
-            });
-        } else {
-            loadOnlineDanmaku(loadType);
-        }
-    }
 
-    function loadOnlineDanmaku(loadType) {
-        getEpisodeInfo(loadType !== LOAD_TYPE.SEARCH)
-            .then((info) => {
-                return new Promise((resolve, reject) => {
-                    if (!info) {
-                        if (loadType !== LOAD_TYPE.INIT) {
-                            reject('播放器未完成加载');
-                        } else {
-                            reject(null);
-                        }
+        // 新请求总是取代旧请求。旧 fetch 会被 abort，无法 abort 的旧异步结果也会被 generation 丢弃。
+        const context = beginLoadContext(loadType, requestedItemId, _media, true);
+        try {
+            if (lsGetItem(lsKeys.useFetchPluginXml.id)) {
+                const pluginItemInfo = await getMapByEmbyItemInfo(context.itemId);
+                assertLoadContext(context, true);
+                updateLoadContextItem(context, pluginItemInfo && pluginItemInfo.itemId);
+                const pluginComments = await getCommentsByPluginApi(context.itemId, context.signal);
+                assertLoadContext(context, true);
+                if (Array.isArray(pluginComments) && pluginComments.length > 0) {
+                    await createDanmaku(pluginComments, context);
+                    assertLoadContext(context, true);
+                    console.log(lsKeys.useFetchPluginXml.name + ':就位');
+                    const pluginTitle = getById(eleIds.videoOsdDanmakuTitle);
+                    if (pluginTitle && pluginTitle.innerText.includes('未匹配')) {
+                        pluginTitle.innerText = `弹幕：${lsKeys.useFetchPluginXml.name} - ${pluginComments.length}条`;
                     }
-                    if (
-                        loadType !== LOAD_TYPE.SEARCH &&
-                        loadType !== LOAD_TYPE.REFRESH &&
-                        loadType !== LOAD_TYPE.RELOAD &&
-                        loadType !== LOAD_TYPE.INIT &&
-                        window.ede.danmaku &&
-                        window.ede.episode_info &&
-                        window.ede.episode_info.episodeId == info.episodeId
-                    ) {
-                        reject('当前播放视频未变动');
-                    } else {
-                        // 保存上一集的信息，用于下一集/上一集推理
-                        if (window.ede.episode_info) {
-                            window.ede.previous_episode_info = { ...window.ede.episode_info };
-                        }
-                        window.ede.episode_info = info;
-                        resolve(info.episodeId);
-                    }
-                });
-            })
-            .then(
-                (episodeId) => {
-                    if (episodeId) {
-                        if (loadType === LOAD_TYPE.RELOAD && window.ede.danmuCache[episodeId]) {
-                            createDanmaku(window.ede.danmuCache[episodeId])
-                                .then(() => {
-                                    console.log('弹幕就位');
-                                })
-                                .catch((err) => {
-                                    console.log(err);
-                                });
-                        } else {
-                            fetchComment(episodeId).then((comments) => {
-                                window.ede.danmuCache[episodeId] = comments;
-                                createDanmaku(comments)
-                                    .then(() => {
-                                        console.log('弹幕就位');
-                                        // embyToast({ text: `弹幕就位,已获取 ${comments.length} 条弹幕` });
-                                    })
-                                    .catch((err) => {
-                                        console.log(err);
-                                    });
-                            });
-                        }
-                    }
-                },
-                (msg) => {
-                    if (msg) {
-                        console.log(msg);
-                    }
-                },
-            )
-            .then(() => {
-                const extCommentCache = window.ede.extCommentCache[window.ede.itemId] || {};
-                objectEntries(extCommentCache).forEach(([key, val]) => {
-                    addExtComments(key, val);
-                })
-                window.ede.loading = false;
-                const danmakuCtrEle = getById(eleIds.danmakuCtr);
-                if (danmakuCtrEle && danmakuCtrEle.style.opacity !== '1') {
-                    danmakuCtrEle.style.opacity = '1';
+                    markDanmakuControlsReady();
+                    return true;
                 }
-            })
-            .catch((err) => {
-                console.log(err);
-            });
+                console.warn(lsKeys.useFetchPluginXml.name + '失败,尝试在线加载');
+            }
+            const loaded = await loadOnlineDanmaku(loadType, context);
+            assertLoadContext(context, true);
+            return loaded;
+        } catch (error) {
+            if (!isAbortError(error)) {
+                console.error('弹幕加载失败:', error);
+            }
+            // 失败或空响应时维持清空状态，绝不继续显示上一集弹幕。
+            if (isLoadContextCurrent(context)) {
+                destroyDanmakuVisuals(true);
+            } else if (window.ede.activeLoadItemId) {
+                window.ede.itemId = window.ede.activeLoadItemId;
+            }
+            return false;
+        } finally {
+            if (isLoadContextCurrent(context)) {
+                window.ede.loading = false;
+                if (window.ede.loadController === context.controller) {
+                    window.ede.loadController = null;
+                }
+            }
+        }
     }
 
-    function danmakuFilter(comments) {
+    function markDanmakuControlsReady() {
+        const danmakuCtrEle = getById(eleIds.danmakuCtr);
+        if (danmakuCtrEle && danmakuCtrEle.style.opacity !== '1') {
+            danmakuCtrEle.style.opacity = '1';
+        }
+    }
+
+    async function loadOnlineDanmaku(loadType, context) {
+        const info = await getEpisodeInfo(loadType !== LOAD_TYPE.SEARCH, context.signal, context.itemId);
+        assertLoadContext(context, true);
+        if (!info || !info.episodeId) {
+            throw new Error(loadType === LOAD_TYPE.INIT ? '弹幕未匹配' : '播放器未完成加载');
+        }
+        updateLoadContextItem(context, info.itemId);
+
+        const previousInfo = window.ede.episode_info;
+        if (previousInfo && previousInfo.episodeId !== info.episodeId) {
+            window.ede.previous_episode_info = { ...previousInfo };
+        }
+        window.ede.episode_info = info;
+
+        const episodeId = info.episodeId;
+        let comments;
+        if (loadType === LOAD_TYPE.RELOAD && Array.isArray(window.ede.danmuCache[episodeId])) {
+            comments = window.ede.danmuCache[episodeId];
+        } else {
+            comments = await fetchComment(episodeId, context.signal, info.apiPrefix);
+            assertLoadContext(context, true);
+            if (!Array.isArray(comments)) {
+                throw new Error('获取弹幕失败或响应为空');
+            }
+            window.ede.danmuCache[episodeId] = comments;
+        }
+
+        const itemExtCommentCache = window.ede.extCommentCache[context.itemId] || {};
+        const extCommentLists = Object.values(itemExtCommentCache).filter(value => Array.isArray(value));
+        const allComments = comments.concat(...extCommentLists);
+        await createDanmaku(allComments, context);
+        assertLoadContext(context, true);
+        console.log('弹幕就位');
+        markDanmakuControlsReady();
+        return true;
+    }
+
+    async function danmakuFilter(comments, context) {
         let _comments = [...comments];
         danmakuAutoFilter(_comments);
         _comments = danmakuTypeFilter(_comments);
         _comments = danmakuSourceFilter(_comments);
         _comments = danmakuDensityLevelFilter(_comments);
         _comments = danmakuKeywordsFilter(_comments);
-        _comments = danmakuMergeSimilar(_comments, lsGetItem(lsKeys.mergeSimilarPercent.id), lsGetItem(lsKeys.mergeSimilarTime.id));
+        _comments = await danmakuMergeSimilar(
+            _comments, lsGetItem(lsKeys.mergeSimilarPercent.id), lsGetItem(lsKeys.mergeSimilarTime.id), context
+        );
         return _comments;
     }
 
@@ -2221,29 +2743,30 @@
         }
         let limit = 9 - level * 2;
         let vertical_limit = 6;
-        let arr_comments = [];
-        let vertical_comments = [];
+        const secondCounts = new Map();
+        const verticalCounts = new Map();
+        const filteredComments = [];
         for (let index = 0; index < comments.length; index++) {
             let element = comments[index];
-            let i = Math.ceil(element.time);
-            let i_v = Math.ceil(element.time / 3);
-            if (!arr_comments[i]) {
-                arr_comments[i] = [];
-            }
-            if (!vertical_comments[i_v]) {
-                vertical_comments[i_v] = [];
-            }
+            const time = Number(element.time);
+            // 异常 API 数据可能包含 NaN、负数或极大的时间值。Map 分桶不会创建巨型稀疏数组。
+            if (!Number.isFinite(time) || time < 0) { continue; }
+            const secondBucket = Math.ceil(time);
+            const verticalBucket = Math.ceil(time / 3);
+            const verticalCount = verticalCounts.get(verticalBucket) || 0;
             // TODO: 屏蔽过滤
-            if (vertical_comments[i_v].length < vertical_limit) {
-                vertical_comments[i_v].push(element);
+            if (verticalCount < vertical_limit) {
+                verticalCounts.set(verticalBucket, verticalCount + 1);
             } else {
                 element.mode = 'rtl';
             }
-            if (arr_comments[i].length < limit) {
-                arr_comments[i].push(element);
+            const secondCount = secondCounts.get(secondBucket) || 0;
+            if (secondCount < limit) {
+                secondCounts.set(secondBucket, secondCount + 1);
+                filteredComments.push(element);
             }
         }
-        return arr_comments.flat();
+        return filteredComments;
     }
 
     /** 通过屏蔽关键词过滤弹幕 */
@@ -2264,28 +2787,36 @@
         );
     }
 
-    function danmakuMergeSimilar(comments, threshold = 50, timeWindow = 15) {
+    async function danmakuMergeSimilar(comments, threshold = 50, timeWindow = 15, context) {
         if (!lsGetItem(lsKeys.mergeSimilarEnable.id)) { return comments; }
     
         const mergedComments = [];
-        const mergedIndexes = [];
+        const mergedIndexes = new Uint8Array(comments.length);
         const startTime = new Date().getTime();
+        let chunkStartTime = startTime;
+        let comparisonCount = 0;
     
         for (let i = 0; i < comments.length; i++) {
-            if (mergedIndexes.includes(i)) { continue; }
+            if (mergedIndexes[i]) { continue; }
     
             let mergedComment = comments[i];
             let count = 1;
             let totalSimilarity = 0;
     
             for (let j = i + 1; j < comments.length && Math.abs(comments[j].time - comments[i].time) <= timeWindow; j++) {
-                if (mergedIndexes.includes(j)) { continue; }
+                if (mergedIndexes[j]) { continue; }
     
                 const similarity = similarityPercentage(mergedComment.text, comments[j].text);
+                comparisonCount++;
                 if (similarity >= threshold) {
                     count++;
-                    mergedIndexes.push(j);
+                    mergedIndexes[j] = 1;
                     totalSimilarity += similarity;
+                }
+                if (comparisonCount % 100 === 0 && Date.now() - chunkStartTime > 12) {
+                    await new Promise(resolve => setTimeout(resolve, 0));
+                    if (context) { assertLoadContext(context, true); }
+                    chunkStartTime = Date.now();
                 }
             }
     
@@ -2458,38 +2989,66 @@
         window.ede.danmaku.emit(comment);
     }
 
-    function createDialog() {
-        require([
-            'emby-select', 'emby-checkbox', 'emby-slider', 'emby-textarea', 'emby-collapse'
-            , 'emby-button',
-        ]);
-        const html = `<div id="${eleIds.dialogContainer}"></div>`;
-        embyDialog({ html, buttons: [{ name: '关闭' }] });
-        waitForElement('#' + eleIds.dialogContainer, afterEmbyDialogCreated);
+    async function createDialog() {
+        const ede = window.ede;
+        if (!ede || ede.dialogOpening || (ede.dialogContainer && ede.dialogContainer.isConnected)) { return; }
+        const dialogItemId = ede.activeLoadItemId || ede.itemId;
+        const dialogGeneration = ++ede.dialogGeneration;
+        ede.dialogOpening = true;
+        let dialogClosedPromise = null;
+        let dialogContainer = null;
+        try {
+            await require([
+                'emby-select', 'emby-checkbox', 'emby-slider', 'emby-textarea', 'emby-collapse'
+                , 'emby-button',
+            ]);
+            if (ede.dialogGeneration !== dialogGeneration) { throw createAbortError('设置窗口已失效'); }
+            const html = `<div id="${eleIds.dialogContainer}"></div>`;
+            dialogClosedPromise = embyDialog({ html, buttons: [{ name: '关闭' }] });
+            if (dialogClosedPromise && typeof dialogClosedPromise.then === 'function') {
+                dialogClosedPromise.then(() => cleanupDialogState(dialogContainer, dialogGeneration));
+            }
+            dialogContainer = await waitForElement('#' + eleIds.dialogContainer, null, 10000, check_interval, 'dialog');
+            if (ede.dialogGeneration !== dialogGeneration || !dialogContainer.isConnected) {
+                throw createAbortError('设置窗口已关闭');
+            }
+            ede.dialogContainer = dialogContainer;
+            ede.dialogRoot = dialogContainer.closest
+                ? (dialogContainer.closest('.' + classes.dialogContainer) || dialogContainer)
+                : dialogContainer.parentNode;
+            // DOM 骨架同步完成即可释放 opening；媒体元数据另行按 dialog token 补齐。
+            afterEmbyDialogCreated(dialogContainer, dialogGeneration, dialogItemId);
+            ede.dialogOpening = false;
+        } catch (error) {
+            if (!isAbortError(error)) { console.error('创建弹幕设置窗口失败:', error); }
+            cleanupDialogState(dialogContainer, dialogGeneration);
+        } finally {
+            if (ede.dialogGeneration === dialogGeneration) { ede.dialogOpening = false; }
+        }
     }
 
-    async function afterEmbyDialogCreated(dialogContainer) {
-        const itemInfoMap = await getMapByEmbyItemInfo();
-        if (itemInfoMap) {
-            window.ede.searchDanmakuOpts = {
-                _id_key: itemInfoMap._id_key,
-                _season_key: itemInfoMap._season_key,
-                _episode_key: itemInfoMap._episode_key,
-                animeId: itemInfoMap.animeId,
-                animeName: itemInfoMap.animeName,
-                seriesOrMovieId: itemInfoMap.seriesOrMovieId,
-                episode: (parseInt(itemInfoMap.episode) || 1) - 1, // convert to index
-                animes: [],
-            }
-        }
-        let formDialogHeader = getByClass(classes.formDialogHeader);
-        const formDialogFooter = getByClass(classes.formDialogFooter);
+    function afterEmbyDialogCreated(dialogContainer, dialogGeneration, dialogItemId) {
+        const runtimeEpisodeInfo = window.ede.episode_info || {};
+        const currentEpisodeInfo = !runtimeEpisodeInfo.itemId
+            || runtimeEpisodeInfo.itemId === dialogItemId ? runtimeEpisodeInfo : {};
+        window.ede.searchDanmakuOpts = {
+            animeId: currentEpisodeInfo.animeId || -1,
+            animeName: currentEpisodeInfo.animeTitle || '',
+            animeOriginalTitle: currentEpisodeInfo.animeOriginalTitle || '',
+            seriesOrMovieId: currentEpisodeInfo.seriesOrMovieId || '',
+            episode: currentEpisodeInfo.episodeIndex || 0,
+            animes: [],
+            metadataReady: false,
+        };
+        const dialogRoot = window.ede.dialogRoot || dialogContainer;
+        let formDialogHeader = getByClass(classes.formDialogHeader, dialogRoot);
+        const formDialogFooter = getByClass(classes.formDialogFooter, dialogRoot);
         formDialogHeader = formDialogHeader || dialogContainer;
         const tabsMenuContainer = document.createElement('div');
         tabsMenuContainer.className = classes.embyTabsMenu;
         tabsMenuContainer.append(embyTabs(danmakuTabOpts, danmakuTabOpts[0].id, 'id', 'name', (value) => {
             danmakuTabOpts.forEach(obj => {
-                const elem = getById(obj.id);
+                const elem = getById(obj.id, dialogContainer);
                 if (elem) { elem.hidden = obj.id !== value.id; }
             });
         }));
@@ -2511,6 +3070,56 @@
         if (formDialogFooter) {
             formDialogFooter.style.padding = '0.3em';
         }
+
+        hydrateDialogMetadata(dialogContainer, dialogGeneration, dialogItemId);
+    }
+
+    async function hydrateDialogMetadata(dialogContainer, dialogGeneration, dialogItemId) {
+        // 基本设置先可交互，媒体信息仅异步补齐手动匹配页。
+        try {
+            const itemInfoMap = await getMapByEmbyItemInfo(dialogItemId);
+            const ede = window.ede;
+            if (!ede || ede.dialogGeneration !== dialogGeneration
+                || ede.dialogContainer !== dialogContainer || !dialogContainer.isConnected || !itemInfoMap
+                || (dialogItemId && ede.activeLoadItemId && ede.activeLoadItemId !== dialogItemId)
+            ) { return; }
+            Object.assign(ede.searchDanmakuOpts, {
+                _id_key: itemInfoMap._id_key,
+                _season_key: itemInfoMap._season_key,
+                _episode_key: itemInfoMap._episode_key,
+                animeId: itemInfoMap.animeId,
+                animeName: itemInfoMap.animeName,
+                animeOriginalTitle: itemInfoMap.animeOriginalTitle || '',
+                seriesOrMovieId: itemInfoMap.seriesOrMovieId,
+                episode: (parseInt(itemInfoMap.episode) || 1) - 1,
+                metadataReady: !!itemInfoMap._episode_key,
+            });
+            const searchInput = getById(eleIds.danmakuSearchName, dialogContainer);
+            if (searchInput) { searchInput.value = itemInfoMap.animeName || ''; }
+            const switchButton = getById(eleIds.danmakuSwitchEpisode, dialogContainer);
+            const episodeSelect = getById(eleIds.danmakuEpisodeNumSelect, dialogContainer);
+            if (switchButton && episodeSelect) { switchButton.disabled = !ede.searchDanmakuOpts.metadataReady; }
+        } catch (error) {
+            console.error('读取当前媒体信息失败,基础设置仍可使用:', error);
+        }
+    }
+
+    function cleanupDialogState(dialogContainer, dialogGeneration) {
+        const ede = window.ede;
+        if (!ede) { return false; }
+        if (dialogGeneration !== undefined && dialogGeneration !== ede.dialogGeneration) { return false; }
+        if (dialogContainer && ede.dialogContainer && dialogContainer !== ede.dialogContainer) { return false; }
+        cancelWaiters('dialog');
+        cancelManualSearch(dialogContainer || ede.dialogContainer);
+        if (ede.dialogLogUnsubscribe) {
+            ede.dialogLogUnsubscribe();
+            ede.dialogLogUnsubscribe = null;
+        }
+        ede.dialogGeneration += 1;
+        ede.dialogContainer = null;
+        ede.dialogRoot = null;
+        ede.dialogOpening = false;
+        return true;
     }
 
     function buildDanmakuSetting(containerId) {
@@ -2962,10 +3571,10 @@
         const searchNameDiv = getById(eleIds.danmakuSearchNameDiv);
         searchNameDiv.append(embyInput({ id: eleIds.danmakuSearchName, value: window.ede.searchDanmakuOpts.animeName, type: 'search' }
             , doDanmakuSearchEpisode));
-        searchNameDiv.append(embyButton({ label: '搜索', iconKey: iconKeys.search}, doDanmakuSearchEpisode));
+        searchNameDiv.append(embyButton({ id: eleIds.danmakuSearchBtn, label: '搜索', iconKey: iconKeys.search}, doDanmakuSearchEpisode));
         searchNameDiv.append(embyButton({ label: '切换[原]标题', iconKey: iconKeys.text_format }, doSearchTitleSwtich));
         getById(eleIds.danmakuEpisodeLoad).append(
-            embyButton({ id: eleIds.danmakuSwitchEpisode, label: '加载弹幕', iconKey: iconKeys.done }, doDanmakuSwitchEpisode)
+            embyButton({ id: eleIds.danmakuSwitchEpisode, label: '加载弹幕', iconKey: iconKeys.done, disabled: true }, doDanmakuSwitchEpisode)
         );
         const currentMatchedDiv = getById(eleIds.currentMatchedDiv);
         currentMatchedDiv.append(
@@ -3199,11 +3808,15 @@
                 ) {
                     return renderBangumiCharacters(charactersDiv, bangumiInfo.characters);
                 }
-                getEpisodeBangumiRel().then(bangumiInfo => {
-                    return fetchJson(bangumiApi.getCharacters(bangumiInfo.subjectId));
+                let fetchedBangumiInfo = null;
+                getEpisodeBangumiRel().then(info => {
+                    fetchedBangumiInfo = info;
+                    return fetchJson(bangumiApi.getCharacters(info.subjectId));
                 }).then(characters => {
-                    bangumiInfo.characters = characters;
+                    fetchedBangumiInfo.characters = characters;
                     renderBangumiCharacters(charactersDiv, characters);
+                }).catch(error => {
+                    console.error('加载 Bangumi 额外信息失败:', error);
                 });
                 function renderBangumiCharacters(container, characters) {
                     characters.map(c => {
@@ -3610,19 +4223,20 @@
     function buildConsoleLog(container) {
         const consoleLogEnable = lsGetItem(lsKeys.consoleLogEnable.id);
         getById(eleIds.consoleLogInfo, container).style.display = consoleLogEnable ? '' : 'none';
-        if (consoleLogEnable) { doConsoleLogChange(consoleLogEnable); }
         const consoleLogCtrlEle = getById(eleIds.consoleLogCtrl, container);
-        consoleLogCtrlEle.append(embyCheckbox({ label: lsKeys.consoleLogEnable.name }, consoleLogEnable, doConsoleLogChange));
+        consoleLogCtrlEle.append(embyCheckbox({ label: lsKeys.consoleLogEnable.name }, consoleLogEnable
+            , (checked) => doConsoleLogChange(checked, container)));
         const consoleLogCountLabel = document.createElement('label');
         consoleLogCountLabel.id = eleIds.consoleLogCountLabel;
         consoleLogCtrlEle.append(
             embyButton({ label: '清空', iconKey: iconKeys.block }, () => {
                 getById(eleIds.consoleLogText, container).value = '';
-                getById(eleIds.consoleLogCountLabel).innerHTML = '';
-                if (window.ede.appLogAspect) { window.ede.appLogAspect.value = ''; }
+                getById(eleIds.consoleLogCountLabel, container).innerHTML = '';
+                if (window.ede.appLogAspect) { window.ede.appLogAspect.clearValue(); }
             })
             , consoleLogCountLabel
         );
+        if (consoleLogEnable) { doConsoleLogChange(true, container); }
         const consoleLogTextInput = getById(eleIds.consoleLogTextInput, container);
         consoleLogTextInput.style.display = consoleLogEnable && lsGetItem(lsKeys.quickDebugOn.id) ? '' : 'none';
         consoleLogTextInput.addEventListener('keydown', (e) => {
@@ -3969,7 +4583,7 @@
             videoOsdDanmakuTitle = document.createElement('h3');
             videoOsdDanmakuTitle.id = eleIds.videoOsdDanmakuTitle;
             videoOsdDanmakuTitle.classList.add(classes.videoOsdTitle);
-            videoOsdDanmakuTitle.style = 'margin-left: auto; white-space: pre-wrap; word-break: break-word; overflow-wrap: break-word; position: absolute; right: 0px; bottom: 0px;';
+            videoOsdDanmakuTitle.style = 'margin-left: auto; white-space: pre-wrap; word-break: break-word; overflow-wrap: break-word; position: absolute; right: 0px; bottom: 0px; pointer-events: none;';
         }
         let text = '弹幕：';
         if (episodeId) {
@@ -4029,25 +4643,111 @@
         lsSetItem(lsKeys.switch.id, flag);
     }
 
+    function cancelManualSearch(dialogContainer) {
+        const ede = window.ede;
+        if (!ede) { return false; }
+        if (dialogContainer && ede.searchDialogContainer && dialogContainer !== ede.searchDialogContainer) {
+            return false;
+        }
+        if (ede.searchController) {
+            try { ede.searchController.abort(); } catch (error) { console.warn(error); }
+        }
+        const oldDialog = ede.searchDialogContainer;
+        ede.searchController = null;
+        ede.searchDialogContainer = null;
+        ede.searchGeneration += 1;
+        if (oldDialog) {
+            const spinnerRoot = oldDialog.closest('.' + classes.dialogContainer) || oldDialog;
+            const spinner = getByClass(classes.mdlSpinner, spinnerRoot);
+            if (spinner) { spinner.classList.add('hide'); }
+            const searchButton = getById(eleIds.danmakuSearchBtn, oldDialog);
+            if (searchButton) { searchButton.disabled = false; }
+        }
+        return true;
+    }
+
+    function beginManualSearch(dialogContainer) {
+        cancelManualSearch();
+        const ede = window.ede;
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const context = {
+            generation: ede.searchGeneration,
+            controller: controller,
+            signal: controller ? controller.signal : undefined,
+            dialogContainer: dialogContainer,
+            dialogGeneration: ede.dialogGeneration,
+        };
+        ede.searchController = controller;
+        ede.searchDialogContainer = dialogContainer;
+        const spinner = getByClass(classes.mdlSpinner, ede.dialogRoot || dialogContainer);
+        if (spinner) { spinner.classList.remove('hide'); }
+        const searchButton = getById(eleIds.danmakuSearchBtn, dialogContainer);
+        if (searchButton) { searchButton.disabled = true; }
+        return context;
+    }
+
+    function isManualSearchCurrent(context) {
+        const ede = window.ede;
+        return !!ede && !!context
+            && ede.searchGeneration === context.generation
+            && ede.dialogGeneration === context.dialogGeneration
+            && ede.dialogContainer === context.dialogContainer
+            && context.dialogContainer.isConnected
+            && (!context.signal || !context.signal.aborted);
+    }
+
+    function assertManualSearchCurrent(context) {
+        if (!isManualSearchCurrent(context)) { throw createAbortError('忽略过期的手动搜索结果'); }
+    }
+
+    function finishManualSearch(context) {
+        if (!isManualSearchCurrent(context)) { return; }
+        const ede = window.ede;
+        const spinner = getByClass(classes.mdlSpinner, ede.dialogRoot || context.dialogContainer);
+        if (spinner) { spinner.classList.add('hide'); }
+        const searchButton = getById(eleIds.danmakuSearchBtn, context.dialogContainer);
+        if (searchButton) { searchButton.disabled = false; }
+        if (ede.searchController === context.controller) { ede.searchController = null; }
+        if (ede.searchDialogContainer === context.dialogContainer) { ede.searchDialogContainer = null; }
+    }
+
     async function doDanmakuSearchEpisode() {
-        let embySearch = getById(eleIds.danmakuSearchName);
-        if (!embySearch) { return; }
-        let searchName = embySearch.value
-        const danmakuRemarkEle = getById(eleIds.danmakuRemark);
+        const ede = window.ede;
+        const dialogContainer = ede && ede.dialogContainer;
+        const embySearch = getById(eleIds.danmakuSearchName, dialogContainer);
+        if (!ede || !dialogContainer || !dialogContainer.isConnected || !embySearch) { return; }
+        const context = beginManualSearch(dialogContainer);
+        const danmakuRemarkEle = getById(eleIds.danmakuRemark, dialogContainer);
+        try {
+            await runDanmakuSearch(context, embySearch, danmakuRemarkEle);
+        } catch (error) {
+            if (!isAbortError(error) && isManualSearchCurrent(context)) {
+                console.error('手动搜索失败:', error);
+                danmakuRemarkEle.innerText = '搜索失败，请稍后重试';
+            }
+        } finally {
+            finishManualSearch(context);
+        }
+    }
+
+    async function runDanmakuSearch(context, embySearch, danmakuRemarkEle) {
+        const dialogContainer = context.dialogContainer;
+        const searchName = embySearch.value.trim();
         danmakuRemarkEle.parentNode.hidden = false;
         danmakuRemarkEle.innerText = searchName ? '' : '请填写标题';
-        const spinnerEle = getByClass(classes.mdlSpinner);
-        spinnerEle && spinnerEle.classList.remove('hide');
+        if (!searchName) {
+            const switchButton = getById(eleIds.danmakuSwitchEpisode, dialogContainer);
+            if (switchButton) { switchButton.disabled = true; }
+            return;
+        }
 
         // 合并所有启用源的搜索结果，并按优先级排序
-        const apiPriority = lsGetItem(lsKeys.apiPriority.id);
-        const apiConfigs = {
-            official: { name: '官方API', prefix: corsProxy + 'https://api.dandanplay.net/api/v2', enabled: lsGetItem(lsKeys.useOfficialApi.id) },
-            custom: { name: '自定义API', prefix: lsGetItem(lsKeys.customApiPrefix.id), enabled: lsGetItem(lsKeys.useCustomApi.id) }
-        };
+        const apiPriority = getApiPriority();
+        const apiConfigs = getApiConfigs();
 
         let allAnimes = [];
         for (const apiKey of apiPriority) {
+            assertManualSearchCurrent(context);
             const config = apiConfigs[apiKey];
             // 确保自定义API有地址时才使用
             if (!config || !config.enabled || (apiKey === 'custom' && !config.prefix)) {
@@ -4067,28 +4767,34 @@
                 }
             }
             console.log(`[手动匹配][${config.name}] 正在搜索: 标题='${manualSearchTitle}', 集数=${manualSearchEpisode || '无'}`);
-            const animaInfo = await fetchSearchEpisodes(manualSearchTitle, manualSearchEpisode, config.prefix);
+            const animaInfo = await fetchSearchEpisodes(
+                manualSearchTitle, manualSearchEpisode, config.prefix, null, context.signal
+            );
+            assertManualSearchCurrent(context);
             if (animaInfo && animaInfo.animes.length > 0) {
-                console.log(`[手动匹配][${config.name}] 搜索成功，找到 ${animaInfo.animes.length} 个结果。`);
+                const selectableAnimes = animaInfo.animes.filter(anime =>
+                    anime && Array.isArray(anime.episodes) && anime.episodes.length > 0
+                );
+                console.log(`[手动匹配][${config.name}] 搜索成功，找到 ${selectableAnimes.length} 个可用结果。`);
                 // 为每个结果打上来源标签
-                animaInfo.animes.forEach(anime => { anime.apiPrefix = config.prefix; anime.apiName = config.name; });
-                allAnimes.push(...animaInfo.animes);
+                selectableAnimes.forEach(anime => { anime.apiPrefix = config.prefix; anime.apiName = config.name; });
+                allAnimes.push(...selectableAnimes);
             } else {
                 console.log(`[手动匹配][${config.name}] 未找到结果。`);
             }
         }
 
-        spinnerEle && spinnerEle.classList.add('hide');
+        assertManualSearchCurrent(context);
         if (allAnimes.length < 1) {
             danmakuRemarkEle.innerText = '搜索结果为空';
-            getById(eleIds.danmakuSwitchEpisode).disabled = true;
-            getById(eleIds.danmakuEpisodeFlag).hidden = true;
+            getById(eleIds.danmakuSwitchEpisode, dialogContainer).disabled = true;
+            getById(eleIds.danmakuEpisodeFlag, dialogContainer).hidden = true;
             return;
         } else {
             danmakuRemarkEle.innerText = '';
         }
-        const danmakuAnimeDiv = getById(eleIds.danmakuAnimeDiv);
-        const danmakuEpisodeNumDiv = getById(eleIds.danmakuEpisodeNumDiv);
+        const danmakuAnimeDiv = getById(eleIds.danmakuAnimeDiv, dialogContainer);
+        const danmakuEpisodeNumDiv = getById(eleIds.danmakuEpisodeNumDiv, dialogContainer);
         danmakuAnimeDiv.innerHTML = '';
         danmakuEpisodeNumDiv.innerHTML = '';
         window.ede.searchDanmakuOpts.animes = allAnimes;
@@ -4098,104 +4804,185 @@
         const animeSelect = embySelect({ id: eleIds.danmakuAnimeSelect, label: '剧集: ', style: 'width: auto;max-width: 100%;' }
             , selectAnimeIdx, allAnimes, 'animeId', opt => `${opt.animeTitle} 类型：${opt.typeDescription} 来源：${opt.apiName}`, doDanmakuAnimeSelect);
         danmakuAnimeDiv.append(animeSelect);
+        const episodes = allAnimes[selectAnimeIdx].episodes || [];
+        const wantedEpisodeIndex = Number.isFinite(Number(window.ede.searchDanmakuOpts.episode))
+            ? Number(window.ede.searchDanmakuOpts.episode) : 0;
+        const selectedEpisodeIndex = Math.max(0, Math.min(wantedEpisodeIndex, Math.max(episodes.length - 1, 0)));
         const episodeNumSelect = embySelect({ id: eleIds.danmakuEpisodeNumSelect, label: '集数: ', style: 'width: auto;max-width: 100%;' }
-            , window.ede.searchDanmakuOpts.episode - 1, allAnimes[selectAnimeIdx].episodes, 'episodeId', (opt, i) => `${i + 1} - ${opt.episodeTitle}`);
+            , selectedEpisodeIndex, episodes, 'episodeId', (opt, i) => `${i + 1} - ${opt.episodeTitle}`);
         danmakuEpisodeNumDiv.append(episodeNumSelect);
-        getById(eleIds.danmakuEpisodeFlag).hidden = false;
-        getById(eleIds.danmakuSwitchEpisode).disabled = false;
+        getById(eleIds.danmakuEpisodeFlag, dialogContainer).hidden = false;
+        getById(eleIds.danmakuSwitchEpisode, dialogContainer).disabled = !window.ede.searchDanmakuOpts.metadataReady;
 
         const selectedAnime = allAnimes[selectAnimeIdx];
         // 始终使用匹配到的海报，如果没有则使用官方API拼接
-        getById(eleIds.searchImg).src = selectedAnime.imageUrl || dandanplayApi.posterImg(selectedAnime.animeId);
+        getById(eleIds.searchImg, dialogContainer).src = selectedAnime.imageUrl || dandanplayApi.posterImg(selectedAnime.animeId);
 
         // 显示API来源
-        const apiSourceDiv = getById(eleIds.searchApiSource);
+        const apiSourceDiv = getById(eleIds.searchApiSource, dialogContainer);
         if (apiSourceDiv) apiSourceDiv.innerText = `来源: ${selectedAnime.apiName}`;
     }
 
-    function doSearchTitleSwtich(e) {
-        const searchInputEle = getById(eleIds.danmakuSearchName);
+    async function doSearchTitleSwtich(e) {
+        const ede = window.ede;
+        const dialogContainer = ede && ede.dialogContainer;
+        const dialogGeneration = ede && ede.dialogGeneration;
+        const switchButton = e.currentTarget;
+        const searchInputEle = getById(eleIds.danmakuSearchName, dialogContainer);
         const attrKey = 'isOriginalTitle';
-        if ('1' === e.target.getAttribute(attrKey)) {
-            e.target.setAttribute(attrKey, '0');
-            return searchInputEle.value = window.ede.searchDanmakuOpts.animeName;
+        if (!switchButton || !searchInputEle) {
+            await embyToast({ text: '切换原标题失败：搜索框已失效' });
+            return;
         }
-        const { _episode_key, seriesOrMovieId } = window.ede.searchDanmakuOpts;
-        const episode_info = JSON.parse(localStorage.getItem(_episode_key));
-        const { animeOriginalTitle } = episode_info;
-        if (animeOriginalTitle) {
-            e.target.setAttribute(attrKey, '1');
-            return searchInputEle.value = animeOriginalTitle;
-        }
-        ApiClient.getItem(ApiClient.getCurrentUserId(), seriesOrMovieId).then(item => {
-            if (item.OriginalTitle) {
-                e.target.setAttribute(attrKey, '1');
-                searchInputEle.value = item.OriginalTitle;
-                episode_info.animeOriginalTitle = item.OriginalTitle;
-                localStorage.setItem(_episode_key, JSON.stringify(episode_info));
-                window.ede.episode_info.animeOriginalTitle = item.OriginalTitle;
+        const searchOpts = ede?.searchDanmakuOpts || {};
+        if ('1' === switchButton.getAttribute(attrKey)) {
+            if (!searchOpts.animeName) {
+                await embyToast({ text: '切换标题失败：当前媒体标题为空' });
+                return;
             }
-        });
+            switchButton.setAttribute(attrKey, '0');
+            searchInputEle.value = searchOpts.animeName;
+            return;
+        }
+
+        const runtimeEpisodeInfo = window.ede?.episode_info;
+        const { _episode_key } = searchOpts;
+        const seriesOrMovieId = searchOpts.seriesOrMovieId || runtimeEpisodeInfo?.seriesOrMovieId;
+        const optsOriginalTitle = typeof searchOpts.animeOriginalTitle === 'string'
+            ? searchOpts.animeOriginalTitle.trim() : '';
+        const runtimeOriginalTitle = typeof runtimeEpisodeInfo?.animeOriginalTitle === 'string'
+            ? runtimeEpisodeInfo.animeOriginalTitle.trim() : '';
+        let animeOriginalTitle = optsOriginalTitle || runtimeOriginalTitle;
+
+        try {
+            if (!animeOriginalTitle) {
+                if (!seriesOrMovieId) {
+                    await embyToast({ text: '获取原标题失败：缺少父级 Series/Movie 信息' });
+                    return;
+                }
+                const item = await ApiClient.getItem(ApiClient.getCurrentUserId(), seriesOrMovieId);
+                animeOriginalTitle = typeof item?.OriginalTitle === 'string'
+                    ? item.OriginalTitle.trim() : '';
+            }
+            if (!animeOriginalTitle) {
+                await embyToast({ text: '当前作品没有可用的原标题' });
+                return;
+            }
+
+            // 设置弹窗可能在 API 返回前已切到其他视频，避免覆盖新的运行时状态。
+            if (!window.ede || window.ede.dialogGeneration !== dialogGeneration
+                || window.ede.dialogContainer !== dialogContainer || !dialogContainer.isConnected
+                || window.ede.searchDanmakuOpts !== searchOpts
+            ) {
+                await embyToast({ text: '当前视频已变更，请重新打开设置后重试' });
+                return;
+            }
+            switchButton.setAttribute(attrKey, '1');
+            searchInputEle.value = animeOriginalTitle;
+            searchOpts.animeOriginalTitle = animeOriginalTitle;
+
+            const currentEpisodeInfo = window.ede?.episode_info;
+            const isSameRuntimeEpisode = currentEpisodeInfo === runtimeEpisodeInfo
+                || (currentEpisodeInfo
+                    && currentEpisodeInfo.seriesOrMovieId === seriesOrMovieId
+                    && Number(currentEpisodeInfo.episodeIndex) === Number(searchOpts.episode));
+            if (isSameRuntimeEpisode && currentEpisodeInfo) {
+                currentEpisodeInfo.animeOriginalTitle = animeOriginalTitle;
+            }
+
+            // 缓存不是切换原标题的前置条件；只更新已存在的当前 API 唯一缓存。
+            try {
+                const uniqueEpisodeKey = _episode_key && getEpisodeCacheKey(_episode_key);
+                const cachedEpisodeInfoStr = uniqueEpisodeKey && localStorage.getItem(uniqueEpisodeKey);
+                if (cachedEpisodeInfoStr) {
+                    const cachedEpisodeInfo = JSON.parse(cachedEpisodeInfoStr);
+                    if (cachedEpisodeInfo && typeof cachedEpisodeInfo === 'object') {
+                        cachedEpisodeInfo.animeOriginalTitle = animeOriginalTitle;
+                        localStorage.setItem(uniqueEpisodeKey, JSON.stringify(cachedEpisodeInfo));
+                    }
+                }
+            } catch (cacheError) {
+                console.warn('更新原标题缓存失败，本次切换仍然有效:', cacheError);
+            }
+        } catch (error) {
+            console.error('获取原标题失败:', error);
+            await embyToast({ text: '获取原标题失败，请稍后重试' });
+        }
     }
 
     function doDanmakuAnimeSelect(value, index, option) {
-        const numDiv = getById(eleIds.danmakuEpisodeNumDiv);
+        const dialogContainer = window.ede && window.ede.dialogContainer;
+        if (!dialogContainer || !dialogContainer.isConnected) { return; }
+        const numDiv = getById(eleIds.danmakuEpisodeNumDiv, dialogContainer);
         numDiv.innerHTML = '';
         const anime = window.ede.searchDanmakuOpts.animes[index];
+        if (!anime || !Array.isArray(anime.episodes) || anime.episodes.length === 0) {
+            const switchButton = getById(eleIds.danmakuSwitchEpisode, dialogContainer);
+            if (switchButton) { switchButton.disabled = true; }
+            return;
+        }
         // 切换剧集时，默认选中第一个分集
         const episodeNumSelect = embySelect({ id: eleIds.danmakuEpisodeNumSelect, label: '集数: ' }, 0, anime.episodes, 'episodeId', (opt, i) => `${i + 1} - ${opt.episodeTitle}`);
         episodeNumSelect.style.maxWidth = '100%';
         numDiv.append(episodeNumSelect);
 
         // 始终使用匹配到的海报
-        getById(eleIds.searchImg).src = anime.imageUrl || dandanplayApi.posterImg(anime.animeId);
+        getById(eleIds.searchImg, dialogContainer).src = anime.imageUrl || dandanplayApi.posterImg(anime.animeId);
 
         // 更新API来源显示
-        const apiSourceDiv = getById(eleIds.searchApiSource);
+        const apiSourceDiv = getById(eleIds.searchApiSource, dialogContainer);
         if (apiSourceDiv) apiSourceDiv.innerText = `来源: ${anime.apiName}`;
     }
 
     function doDanmakuSwitchEpisode() {
-        const animeSelect = getById(eleIds.danmakuAnimeSelect);
-        const episodeNumSelect = getById(eleIds.danmakuEpisodeNumSelect);
-        const anime = window.ede.searchDanmakuOpts.animes[animeSelect.selectedIndex];
+        const ede = window.ede;
+        const dialogContainer = ede && ede.dialogContainer;
+        const searchOpts = ede && ede.searchDanmakuOpts;
+        const animeSelect = getById(eleIds.danmakuAnimeSelect, dialogContainer);
+        const episodeNumSelect = getById(eleIds.danmakuEpisodeNumSelect, dialogContainer);
+        if (!dialogContainer || !dialogContainer.isConnected || !searchOpts || !searchOpts.metadataReady
+            || !searchOpts._episode_key || !animeSelect || !episodeNumSelect
+        ) {
+            embyToast({ text: '媒体信息尚未就绪，请稍后再试' });
+            return;
+        }
+        const anime = searchOpts.animes[animeSelect.selectedIndex];
+        if (!anime || !Array.isArray(anime.episodes) || !anime.episodes[episodeNumSelect.selectedIndex]) {
+            embyToast({ text: '所选剧集没有可用分集' });
+            return;
+        }
 
         // 构造一个更完整的 episodeInfo 对象
-        const { _episode_key, seriesOrMovieId } = window.ede.searchDanmakuOpts;
+        const { _episode_key, seriesOrMovieId } = searchOpts;
         const episodeInfo = {
             episodeId: episodeNumSelect.value,
-            episodeTitle: episodeNumSelect.options[episodeNumSelect.selectedIndex].text,
-            episodeIndex: episodeNumSelect.selectedIndex,
+            episodeTitle: anime.episodes[episodeNumSelect.selectedIndex].episodeTitle,
+            episodeIndex: searchOpts.episode,
             bgmEpisodeIndex: episodeNumSelect.selectedIndex,
             animeId: anime.animeId,
             animeTitle: anime.animeTitle,
-            animeOriginalTitle: '',
+            animeOriginalTitle: searchOpts.animeOriginalTitle || '',
             imageUrl: anime.imageUrl,
             seriesOrMovieId: seriesOrMovieId,
+            itemId: ede.activeLoadItemId || ede.itemId || '',
             apiPrefix: anime.apiPrefix,
             apiName: anime.apiName,
         };
         const seasonInfo = {
             name: anime.animeTitle,
-            episodeOffset: episodeNumSelect.selectedIndex - window.ede.searchDanmakuOpts.episode,
+            episodeOffset: episodeNumSelect.selectedIndex - searchOpts.episode,
+            animeId: anime.animeId,
+            apiPrefix: anime.apiPrefix,
+            apiName: anime.apiName,
         }
-        writeLsSeasonInfo(window.ede.searchDanmakuOpts._season_key, seasonInfo);
+        writeLsSeasonInfo(searchOpts._season_key, seasonInfo);
 
-        // 使用与 getEpisodeInfo 中相同的逻辑来构造缓存键
-        const useOfficialApi = lsGetItem(lsKeys.useOfficialApi.id);
-        const useCustomApi = lsGetItem(lsKeys.useCustomApi.id);
-        const apiPriority = lsGetItem(lsKeys.apiPriority.id);
-        const enabledApis = apiPriority.filter(apiKey => {
-            if (apiKey === 'official') return useOfficialApi;
-            if (apiKey === 'custom') return useCustomApi;
-            return false;
-        });
-        const unique_episode_key = lsLocalKeys.apiPrefix + `${enabledApis.join('_')}_` + _episode_key;
+        const unique_episode_key = getEpisodeCacheKey(_episode_key);
         localStorage.setItem(unique_episode_key, JSON.stringify(episodeInfo));
 
         console.log(`手动匹配成功，已加载新弹幕信息:`, episodeInfo);
         loadDanmaku(LOAD_TYPE.RELOAD);
-        closeEmbyDialog();
+        closeEmbyDialog(ede.dialogRoot);
     }
 
     function writeLsSeasonInfo(_season_key, newSeasonInfo) {
@@ -4311,30 +5098,47 @@
         btn.disabled = isSame;
     }
 
-    function doConsoleLogChange(checked) {
+    function doConsoleLogChange(checked, container) {
         lsSetItem(lsKeys.consoleLogEnable.id, checked);
-        // consoleLogTextEle.style.display = checked ? '' : 'none';
-        getById(eleIds.consoleLogInfo).style.display = checked ? '' : 'none';
-        const consoleLogTextEle = getById(eleIds.consoleLogText);
+        const root = container || window.ede.dialogRoot || document;
+        const consoleLogInfoEle = getById(eleIds.consoleLogInfo, root);
+        const consoleLogTextEle = getById(eleIds.consoleLogText, root);
+        if (!consoleLogInfoEle || !consoleLogTextEle) { return; }
+        consoleLogInfoEle.style.display = checked ? '' : 'none';
+        if (window.ede.dialogLogUnsubscribe) {
+            window.ede.dialogLogUnsubscribe();
+            window.ede.dialogLogUnsubscribe = null;
+        }
         if (checked) {
             if (!window.ede.appLogAspect) {
                 window.ede.appLogAspect = new AppLogAspect().init();
             }
             consoleLogTextEle.value = window.ede.appLogAspect.value;
-            window.ede.appLogAspect.on(newValue => {
+            let unsubscribe = null;
+            unsubscribe = window.ede.appLogAspect.on((newValue, lineCount) => {
+                if (!consoleLogTextEle.isConnected) {
+                    unsubscribe();
+                    if (window.ede.dialogLogUnsubscribe === unsubscribe) {
+                        window.ede.dialogLogUnsubscribe = null;
+                    }
+                    return;
+                }
                 if (consoleLogTextEle.value.length !== newValue.length) {
                     consoleLogTextEle.value = newValue;
                     consoleLogTextEle.scrollTop = consoleLogTextEle.scrollHeight;
-                    const consoleLogCountLabel = getById(eleIds.consoleLogCountLabel);
+                    const consoleLogCountLabel = getById(eleIds.consoleLogCountLabel, root);
                     if (consoleLogCountLabel) {
-                        consoleLogCountLabel.innerHTML = `清空 ${newValue.split('\n').length - 1} 行`;
+                        consoleLogCountLabel.innerHTML = `清空 ${lineCount} 行`;
                     }
                 }
             });
+            window.ede.dialogLogUnsubscribe = unsubscribe;
         } else {
             consoleLogTextEle.value = '';
-            window.ede.appLogAspect.destroy();
-            window.ede.appLogAspect = null;
+            if (window.ede.appLogAspect) {
+                window.ede.appLogAspect.destroy();
+                window.ede.appLogAspect = null;
+            }
         }
     }
 
@@ -4625,6 +5429,8 @@
                 const e = new Event('change');
                 e.isManual = true;
                 slider.dispatchEvent(e);
+            }).catch(error => {
+                if (!isAbortError(error)) { console.error('滑块初始化失败:', error); }
             });
         }
         if (OS.isEmbyTheater()) {
@@ -4652,8 +5458,15 @@
             .catch(error => { console.log('点击弹出框外部取消: ' + error) });
     }
 
-    function closeEmbyDialog() {
-        getByClass(classes.formDialogFooterItem).dispatchEvent(new Event('click'));
+    function closeEmbyDialog(dialogRoot) {
+        const root = dialogRoot || (window.ede && window.ede.dialogRoot);
+        if (!root) { return false; }
+        const closeButton = getByClass(classes.formDialogFooterItem, root);
+        if (closeButton) {
+            closeButton.dispatchEvent(new Event('click'));
+            return true;
+        }
+        return false;
     }
 
     function embyImg(src, style, id, draggable = false) {
@@ -4775,6 +5588,14 @@
         window.ede.destroyIntervalIds = [];
     }
 
+    function cancelWaiters(waiterType) {
+        const ede = window.ede;
+        if (!ede || !ede.waiterCancels) { return; }
+        ede.waiterCancels.slice().forEach(waiter => {
+            if (!waiterType || waiter.type === waiterType) { waiter.cancel(); }
+        });
+    }
+
     /**
      * @param {string|object} target - 等待目标,string 为 selector,object 目标高级自定义 { element: ele, needParent: true }
      * @param {function} callback - 等待目标获取成功后的回调函数,参数为元素
@@ -4784,18 +5605,49 @@
      *   - 如果目标元素在超时时间内被找到,Promise 将 resolve 为目标元素 (HTMLElement)
      *   - 如果超时且未找到目标元素,Promise 将 reject 为一个 Error 对象,表示查找失败
     */
-    function waitForElement(target, callback, timeout = 10000, interval = check_interval) {
+    function waitForElement(target, callback, timeout = 10000, interval = check_interval, waiterType = 'general') {
         let intervalId = null;
         let timeoutId = null;
-        const isSelector = typeof target === 'string';
-        const elementMark = isSelector ? target : target.element.tagName;
-    
+        let settled = false;
+        const isSelector = typeof target === 'string' || !!target.selector;
+        const selector = typeof target === 'string' ? target : target.selector;
+        const queryRoot = !isSelector || typeof target === 'string' ? document : (target.root || document);
+        const elementMark = isSelector ? selector : target.element.tagName;
+        let waiterRecord = null;
+
         const promise = new Promise((resolve, reject) => {
+            function unregister() {
+                if (!window.ede || !waiterRecord) { return; }
+                const index = window.ede.waiterCancels.indexOf(waiterRecord);
+                if (index >= 0) { window.ede.waiterCancels.splice(index, 1); }
+            }
+            function clearTimers() {
+                if (intervalId !== null) { clearInterval(intervalId); intervalId = null; }
+                if (timeoutId !== null) { clearTimeout(timeoutId); timeoutId = null; }
+            }
+            function rejectWait(error) {
+                if (settled) { return; }
+                settled = true;
+                clearTimers();
+                unregister();
+                reject(error);
+            }
+            function resolveWait(element) {
+                if (settled) { return; }
+                settled = true;
+                clearTimers();
+                unregister();
+                try {
+                    const callbackResult = callback ? callback(element) : null;
+                    Promise.resolve(callbackResult).then(() => resolve(element), reject);
+                } catch (error) {
+                    reject(error);
+                }
+            }
             function checkElement() {
-                console.log(`waitForElement: checking element[${elementMark}]`);
                 let element = null;
                 if (isSelector) {
-                    element = document.querySelector(target);
+                    element = queryRoot.querySelector(selector);
                 } else {
                     if (target.needParent) {
                         element = target.element.parentNode;
@@ -4804,23 +5656,22 @@
                     }
                 }
                 if (element) {
-                    clearInterval(intervalId);
-                    clearTimeout(timeoutId);
-                    if (callback) {
-                        callback(element);
-                    }
-                    resolve(element);
+                    resolveWait(element);
                 }
             }
-    
-            intervalId = setInterval(checkElement, interval);
-            window.ede.destroyIntervalIds.push(intervalId);
-    
-            if (timeout > 0) {
+
+            waiterRecord = {
+                type: waiterType,
+                cancel: () => rejectWait(createAbortError(`等待元素[${elementMark}]已取消`)),
+            };
+            if (window.ede) { window.ede.waiterCancels.push(waiterRecord); }
+            checkElement();
+            if (!settled) { intervalId = setInterval(checkElement, interval); }
+
+            if (!settled && timeout > 0) {
                 timeoutId = setTimeout(() => {
-                    clearInterval(intervalId);
                     console.log(`waitForElement: unable to find element[${elementMark}], timeout: ${timeout}`);
-                    reject(new Error(`Element [${elementMark}] not found within ${timeout}ms`));
+                    rejectWait(new Error(`Element [${elementMark}] not found within ${timeout}ms`));
                 }, timeout);
             }
         });
@@ -4888,10 +5739,14 @@
         if (headerClockEle) {
             headerClockEle.remove();
         }
-        destroyAllInterval();
+        if (window.ede && window.ede.headerClockIntervalId) {
+            clearInterval(window.ede.headerClockIntervalId);
+            window.ede.headerClockIntervalId = null;
+        }
     }
 
     function addHeaderClock() {
+        removeHeaderClock();
         const warpper = getByClass('headerMiddle');
         let headerClockEle = getById('headerClock');
         if (!warpper) {
@@ -4917,7 +5772,7 @@
         updateClock();
         const intervalId = setInterval(updateClock, 1000);
     
-        window.ede.destroyIntervalIds.push(intervalId);
+        window.ede.headerClockIntervalId = intervalId;
         return intervalId;
     }
 
@@ -4928,84 +5783,230 @@
         });
     }
 
-    /**
-     * 添加事件并先移除事件
-     * from emby videoosd.js bindToPlayer events, warning: not dom event
-     * @param {Object} eventsMap { eventName: fn } fn 请勿使用匿名函数,off 时无法移除事件
-     * @returns null
-     */
-    async function playbackEventsRefresh(eventsMap) {
-        const [playbackManager, events] = await require(['playbackManager', 'events']);
-        const player = playbackManager.getCurrentPlayer();
-        if (!player) { return; }
-        objectEntries(eventsMap).forEach(([eventName, fn]) => {
-            // 无法修改 fn ,会导致引用变更重复添加,events.off 中的 array.indexOf(fn) 返回 -1
-            events.off(player, eventName, fn);
-            events.on(player, eventName, fn);
+    function getAllPlaybackHandlers() {
+        return {
+            playbackstart: onPlaybackStart,
+            playbackstop: onPlaybackStop,
+            timeupdate: onAdapterTimeUpdate,
+            pause: onAdapterPause,
+            unpause: onAdapterUnpause,
+        };
+    }
+
+    function unbindPlaybackEvents() {
+        const ede = window.ede;
+        if (!ede || !ede.boundPlayer || !ede.playbackEvents) { return; }
+        objectEntries(getAllPlaybackHandlers()).forEach(([eventName, fn]) => {
+            try { ede.playbackEvents.off(ede.boundPlayer, eventName, fn); } catch (error) { console.warn(error); }
         });
+        ede.boundPlayer = null;
+        ede.playbackEvents = null;
+        ede.playbackManager = null;
+    }
+
+    async function playbackEventsRefresh(listenerToken) {
+        const [playbackManager, events] = await require(['playbackManager', 'events']);
+        if (!isListenerTokenCurrent(listenerToken)) { return null; }
+        const player = playbackManager.getCurrentPlayer();
+        if (!player) { return null; }
+        const ede = window.ede;
+        if (ede.boundPlayer && (ede.boundPlayer !== player || ede.playbackEvents !== events)) {
+            unbindPlaybackEvents();
+        }
+        ede.boundPlayer = player;
+        ede.playbackEvents = events;
+        ede.playbackManager = playbackManager;
+        const allHandlers = getAllPlaybackHandlers();
+        objectEntries(allHandlers).forEach(([eventName, fn]) => {
+            try { events.off(player, eventName, fn); } catch (error) { console.warn(error); }
+        });
+        const activeHandlers = {
+            playbackstart: onPlaybackStart,
+            playbackstop: onPlaybackStop,
+        };
+        if (ede.h5VideoAdapter) {
+            activeHandlers.timeupdate = onAdapterTimeUpdate;
+            activeHandlers.pause = onAdapterPause;
+            activeHandlers.unpause = onAdapterUnpause;
+        }
+        objectEntries(activeHandlers).forEach(([eventName, fn]) => events.on(player, eventName, fn));
+        return player;
+    }
+
+    function getNativeMedia(containerOnly = false) {
+        const container = document.querySelector(mediaContainerQueryStr);
+        let videos = container ? Array.from(container.querySelectorAll('video')) : [];
+        if (videos.length === 0 && !containerOnly) {
+            // 部分旧客户端把 video 放在 OSD 容器外；仅接受已知播放器容器/类，避免误选预览视频。
+            videos = Array.from(document.querySelectorAll([
+                'video.htmlvideoplayer',
+                '.htmlVideoPlayerContainer video',
+                '.videoPlayerContainer video',
+                '[data-type="video-osd"] video',
+            ].join(',')));
+        }
+        return videos.find(video => video.id !== eleIds.h5VideoAdapter
+            && video.isConnected
+            && !(video.closest && video.closest('.hide'))) || null;
+    }
+
+    function getActiveMedia() {
+        const nativeMedia = getNativeMedia();
+        if (nativeMedia) { return nativeMedia; }
+        const ede = window.ede;
+        const adapter = ede && ede.h5VideoAdapter ? ede.h5VideoAdapter : getById(eleIds.h5VideoAdapter);
+        return adapter && adapter.isConnected ? adapter : null;
+    }
+
+    function stopNativeMediaMonitor() {
+        const ede = window.ede;
+        if (!ede) { return; }
+        ede.nativeMediaMonitorGeneration += 1;
+        if (ede.nativeMediaObserver) {
+            ede.nativeMediaObserver.disconnect();
+            ede.nativeMediaObserver = null;
+        }
+        if (ede.nativeMediaMonitorTimeoutId) {
+            clearTimeout(ede.nativeMediaMonitorTimeoutId);
+            ede.nativeMediaMonitorTimeoutId = null;
+        }
+        if (ede.nativeMediaMonitorIntervalId) {
+            clearInterval(ede.nativeMediaMonitorIntervalId);
+            ede.nativeMediaMonitorIntervalId = null;
+        }
+    }
+
+    function upgradeToNativeMedia(nativeMedia, monitorGeneration) {
+        const ede = window.ede;
+        if (!ede || ede.nativeMediaMonitorGeneration !== monitorGeneration
+            || !ede.h5VideoAdapter || !nativeMedia || !nativeMedia.isConnected
+        ) { return; }
+        const itemId = ede.activeLoadItemId || ede.itemId;
+        console.log('检测到延迟出现的原生 video，正在从虚拟适配器升级');
+        stopNativeMediaMonitor();
+        cancelActiveLoad();
+        destroyDanmakuVisuals(true);
+        destroyH5VideoAdapter();
+        if (itemId) {
+            ede.itemId = itemId;
+            ede.activeLoadItemId = itemId;
+        }
+        const listenerToken = beginListenerInitChain();
+        scheduleListenerInit(0, listenerToken);
+    }
+
+    function startNativeMediaMonitor() {
+        const ede = window.ede;
+        if (!ede || !ede.h5VideoAdapter || typeof MutationObserver !== 'function') { return; }
+        stopNativeMediaMonitor();
+        const monitorGeneration = ede.nativeMediaMonitorGeneration;
+        const checkNativeMedia = () => {
+            if (!window.ede || window.ede.nativeMediaMonitorGeneration !== monitorGeneration) { return; }
+            const nativeMedia = getNativeMedia(true);
+            if (nativeMedia) { upgradeToNativeMedia(nativeMedia, monitorGeneration); }
+        };
+        ede.nativeMediaObserver = new MutationObserver(mutations => {
+            const videoAdded = mutations.some(mutation => Array.from(mutation.addedNodes).some(node =>
+                node.nodeType === 1 && (node.tagName === 'VIDEO'
+                    || (node.querySelector && node.querySelector('video')))
+            ));
+            if (videoAdded) { checkNativeMedia(); }
+        });
+        ede.nativeMediaObserver.observe(document.body, {
+            childList: true,
+            subtree: true,
+        });
+        ede.nativeMediaMonitorIntervalId = setInterval(checkNativeMedia, 500);
+        // 原生播放器若会创建 video，通常在播放初始化阶段完成；避免长期观察整个页面。
+        ede.nativeMediaMonitorTimeoutId = setTimeout(() => {
+            if (window.ede && window.ede.nativeMediaMonitorGeneration === monitorGeneration) {
+                stopNativeMediaMonitor();
+            }
+        }, 15000);
+        checkNativeMedia();
     }
 
     async function initH5VideoAdapter() {
-        let _media = document.querySelector(mediaQueryStr);
-        if (_media) {
-            if (_media.id) { // 若是手动创建的<video>
-                videoTimeUpdateInterval(_media, true);
-            }
-            return;
+        const nativeMedia = getNativeMedia();
+        if (nativeMedia) {
+            stopNativeMediaMonitor();
+            destroyH5VideoAdapter();
+            return nativeMedia;
         }
         console.log('播放页不存在 video 标签,适配器处理开始');
-        _media = document.createElement('video');
-        // !!! Apple 设备上此属性必须存在,否则 currentTime = 0 无法更新; 而其他设备反而不能有
-        if (OS.isApple()) { _media.src = ''; }
-        _media.style.display = 'none';
-        _media.id = eleIds.h5VideoAdapter;
-        _media.classList.add('htmlvideoplayer', 'moveUpSubtitles');
-        document.body.prepend(_media);
-
-        _media.play();
+        let _media = getById(eleIds.h5VideoAdapter);
+        if (!_media) {
+            _media = document.createElement('video');
+            // Apple 设备上此属性必须存在,否则 currentTime = 0 无法更新。
+            if (OS.isApple()) { _media.src = ''; }
+            _media.style.display = 'none';
+            _media.id = eleIds.h5VideoAdapter;
+            _media.classList.add('htmlvideoplayer', 'moveUpSubtitles');
+            document.body.prepend(_media);
+            const playPromise = _media.play();
+            if (playPromise && typeof playPromise.catch === 'function') {
+                playPromise.catch(() => {});
+            }
+        }
+        window.ede.h5VideoAdapter = _media;
         videoTimeUpdateInterval(_media, true);
-
-        // 以下暂未遇到匿名函数导致的事件重复,等出现时再匿名转命名函数
-        require(['playbackManager'], (playbackManager) => {
-            playbackEventsRefresh({
-                'timeupdate': (e) => {
-                    // conver to seconds from Ticks
-                    const realCurrentTime = playbackManager.currentTime(playbackManager.getCurrentPlayer()) / 1e7;
-                    const mediaTime = _media.currentTime;
-                    _media.currentTime = realCurrentTime;
-                    // playbackRate 同步依赖至少 100ms currentTime 变更
-                    const embyPlaybackRate = playbackManager.getPlayerState().PlayState.PlaybackRate;
-                    _media.playbackRate = embyPlaybackRate ? embyPlaybackRate : 1;
-                    // 当前时间与上次记录时间差值大于2秒,则判定为用户操作进度,seeking 事件必须在 currentTime 更改后触发,否则回退后弹幕将消失
-                    if (Math.abs(mediaTime - realCurrentTime) > 2) {
-                        _media.dispatchEvent(new Event('seeking'));
-                        console.warn('seeking', realCurrentTime, mediaTime);
-                    }
-                    if (lsGetItem(lsKeys.debugH5VideoAdapterEnable.id)) {
-                        console.warn(`${eleIds.h5VideoAdapter}, currentTime: ${_media.currentTime}, playbackRate: ${_media.playbackRate}`);
-                    }
-                },
-            });
-        });
-        playbackEventsRefresh({
-            'pause': (e) => {
-                console.warn(e.type);
-                _media.dispatchEvent(new Event('pause'));
-                videoTimeUpdateInterval(_media, false);
-            },
-            'unpause': (e) => {
-                console.warn(e.type);
-                _media.dispatchEvent(new Event('play'));
-                videoTimeUpdateInterval(_media, true);
-            },
-        });
+        startNativeMediaMonitor();
         console.log('已创建虚拟 video 标签,适配器处理正确结束');
+        return _media;
+    }
+
+    function onAdapterTimeUpdate() {
+        const ede = window.ede;
+        const _media = ede && ede.h5VideoAdapter;
+        const playbackManager = ede && ede.playbackManager;
+        const player = ede && ede.boundPlayer;
+        if (!_media || !playbackManager || !player) { return; }
+        try {
+            const realCurrentTime = playbackManager.currentTime(player) / 1e7;
+            const mediaTime = _media.currentTime;
+            _media.currentTime = realCurrentTime;
+            const playerState = playbackManager.getPlayerState();
+            const playState = playerState && playerState.PlayState;
+            _media.playbackRate = playState && playState.PlaybackRate ? playState.PlaybackRate : 1;
+            if (Math.abs(mediaTime - realCurrentTime) > 2) {
+                _media.dispatchEvent(new Event('seeking'));
+            }
+            if (lsGetItem(lsKeys.debugH5VideoAdapterEnable.id)) {
+                console.warn(`${eleIds.h5VideoAdapter}, currentTime: ${_media.currentTime}, playbackRate: ${_media.playbackRate}`);
+            }
+        } catch (error) {
+            console.warn('同步虚拟 video 时间失败:', error);
+        }
+    }
+
+    function onAdapterPause() {
+        const _media = window.ede && window.ede.h5VideoAdapter;
+        if (!_media) { return; }
+        _media.dispatchEvent(new Event('pause'));
+        videoTimeUpdateInterval(_media, false);
+    }
+
+    function onAdapterUnpause() {
+        const _media = window.ede && window.ede.h5VideoAdapter;
+        if (!_media) { return; }
+        _media.dispatchEvent(new Event('play'));
+        videoTimeUpdateInterval(_media, true);
+    }
+
+    function destroyH5VideoAdapter() {
+        const ede = window.ede;
+        const adapter = ede && ede.h5VideoAdapter ? ede.h5VideoAdapter : getById(eleIds.h5VideoAdapter);
+        if (adapter) {
+            videoTimeUpdateInterval(adapter, false);
+            adapter.remove();
+        }
+        if (ede) { ede.h5VideoAdapter = null; }
     }
 
     // 平滑补充<video> timeupdate 中秒级间隔缺失的 100ms 间隙
     function videoTimeUpdateInterval(media, enable) {
-        const _media = media || document.querySelector(mediaQueryStr);
-        if (!_media) { return; }
+        const _media = media || (window.ede && window.ede.h5VideoAdapter);
+        if (!_media || _media.id !== eleIds.h5VideoAdapter) { return; }
         if (enable && !_media.timeupdateIntervalId) {
             _media.timeupdateIntervalId = setInterval(() => { _media.currentTime += 100 / 1e3 }, 100);
         } else if (!enable && _media.timeupdateIntervalId) {
@@ -5014,48 +6015,120 @@
         }
     }
 
+    function teardownPlaybackSession() {
+        const ede = window.ede;
+        if (!ede) { return; }
+        cancelActiveLoad();
+        destroyDanmakuVisuals(true);
+        danmakuAutoFilterCancel();
+        timeoutCallbackClear();
+        removeHeaderClock();
+        cancelWaiters();
+        destroyAllInterval();
+        cancelListenerInit();
+        cancelPlaybackStartConfirmation();
+        stopNativeMediaMonitor();
+        const dialogRoot = ede.dialogRoot;
+        const dialogContainer = ede.dialogContainer;
+        const dialogGeneration = ede.dialogGeneration;
+        if (dialogRoot) { closeEmbyDialog(dialogRoot); }
+        cleanupDialogState(dialogContainer, dialogGeneration);
+        destroyH5VideoAdapter();
+        unbindPlaybackEvents();
+        document.removeEventListener('video-osd-show', onVideoOsdShow);
+        document.removeEventListener('video-osd-hide', onVideoOsdHide);
+        removeAllById(eleIds.danmakuCtr);
+        if (ede.dialogLogUnsubscribe) {
+            ede.dialogLogUnsubscribe();
+            ede.dialogLogUnsubscribe = null;
+        }
+        if (ede.appLogAspect) {
+            ede.appLogAspect.destroy();
+            ede.appLogAspect = null;
+        }
+        ede.uiInitPromise = null;
+        if (ede.episode_info) {
+            ede.previous_episode_info = { ...ede.episode_info };
+            ede.episode_info = null;
+        }
+        ede.activeLoadItemId = '';
+        ede.itemId = '';
+    }
+
     function beforeDestroy(e) {
-        if (e.detail.type !== 'video-osd') {
+        if (!e.detail || e.detail.type !== 'video-osd') {
             return;
         }
-        // 此段销毁不重要,可有可无,仅是规范使用,清除弹幕,但未销毁 danmaku 实例
-        if (window.ede.danmaku) {
-            window.ede.danmaku.clear();
-        }
-        // 销毁弹幕按钮容器简单,双 mediaContainerQueryStr 下免去 DOM 位移操作
-        const danmakuCtr = getById(eleIds.danmakuCtr);
-        if (danmakuCtr) {
-            danmakuCtr.remove();
-        }
-        // const h5VideoAdapterEle = getById(eleIds.h5VideoAdapter);
-        // if (h5VideoAdapterEle) {
-        //     h5VideoAdapterEle.remove();
-        // }
-        // 销毁平滑补充 timeupdate 定时器
-        videoTimeUpdateInterval(null, false);
-        // 销毁可能残留的定时器
-        destroyAllInterval();
+        teardownPlaybackSession();
         // 退出播放页面重置轴偏秒
         lsSetItem(lsKeys.timelineOffset.id, lsKeys.timelineOffset.defaultValue);
     }
 
+    function beginListenerInitChain() {
+        const ede = window.ede;
+        if (!ede) { return -1; }
+        if (ede.listenerRetryTimeoutId) {
+            clearTimeout(ede.listenerRetryTimeoutId);
+            ede.listenerRetryTimeoutId = null;
+        }
+        return ++ede.listenerGeneration;
+    }
+
+    function cancelListenerInit() {
+        beginListenerInitChain();
+    }
+
+    async function scheduleListenerInit(attempt = 0, listenerToken) {
+        const ede = window.ede;
+        if (!ede) { return; }
+        const token = listenerToken === undefined ? beginListenerInitChain() : listenerToken;
+        if (token !== ede.listenerGeneration) { return; }
+        let ready = false;
+        try {
+            ready = await initListener(token);
+        } catch (error) {
+            if (token === ede.listenerGeneration) { console.error('播放器Listener初始化失败:', error); }
+        }
+        if (!window.ede || token !== window.ede.listenerGeneration) { return; }
+        if (ready) {
+            ede.listenerRetryTimeoutId = null;
+            if (!ede.loading && !ede.danmaku && ede.itemId) {
+                loadDanmaku(LOAD_TYPE.INIT, ede.itemId);
+            }
+            return;
+        }
+        if (attempt >= 20) {
+            console.error('播放器Listener初始化超时');
+            return;
+        }
+        ede.listenerRetryTimeoutId = setTimeout(() => {
+            if (window.ede && token === window.ede.listenerGeneration) {
+                window.ede.listenerRetryTimeoutId = null;
+                scheduleListenerInit(attempt + 1, token);
+            }
+        }, 250);
+    }
+
     function onViewShow(e) {
         console.log(e.type, e);
+        if (!window.ede) { window.ede = new EDE(); }
+        const itemId = e.detail && e.detail.params && e.detail.params.id ? e.detail.params.id : '';
+        window.ede.itemId = itemId;
+        window.ede.activeLoadItemId = itemId;
         customeUrl.init();
         lsGetItem(lsKeys.quickDebugOn.id) && !getById(eleIds.danmakuSettingBtnDebug) && quickDebug();
         addEasterEggListener();
         if (e.detail.type === 'video-osd') {
-            if (!window.ede) { window.ede = new EDE(); }
             if (!window.ede.appLogAspect && lsGetItem(lsKeys.consoleLogEnable.id)) {
                 window.ede.appLogAspect = new AppLogAspect().init();
             }
             initUI();
-            initH5VideoAdapter();
-            // loadDanmaku(LOAD_TYPE.INIT);
-            initListener();
+            const listenerToken = beginListenerInitChain();
+            initH5VideoAdapter().then(() => scheduleListenerInit(0, listenerToken)).catch(error => {
+                console.error('视频适配器初始化失败:', error);
+            });
             initCss();
         }
-        window.ede.itemId = e.detail.params.id ? e.detail.params.id : '';
     }
 
     // emby/jellyfin CustomEvent. see: https://github.com/MediaBrowser/emby-web-defaultskin/blob/822273018b82a4c63c2df7618020fb837656868d/nowplaying/videoosd.js#L698
