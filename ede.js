@@ -2477,6 +2477,7 @@
                 _episode_key: itemInfoMap._episode_key,
                 animeId: itemInfoMap.animeId,
                 animeName: itemInfoMap.animeName,
+                animeOriginalTitle: window.ede.episode_info?.animeOriginalTitle || '',
                 seriesOrMovieId: itemInfoMap.seriesOrMovieId,
                 episode: (parseInt(itemInfoMap.episode) || 1) - 1, // convert to index
                 animes: [],
@@ -4113,29 +4114,64 @@
         if (apiSourceDiv) apiSourceDiv.innerText = `来源: ${selectedAnime.apiName}`;
     }
 
-    function doSearchTitleSwtich(e) {
+    async function doSearchTitleSwtich(e) {
         const searchInputEle = getById(eleIds.danmakuSearchName);
+        const switchButton = e.currentTarget || e.target;
+        const searchOpts = window.ede && window.ede.searchDanmakuOpts;
+        if (!searchInputEle || !switchButton || !searchOpts) { return; }
         const attrKey = 'isOriginalTitle';
-        if ('1' === e.target.getAttribute(attrKey)) {
-            e.target.setAttribute(attrKey, '0');
-            return searchInputEle.value = window.ede.searchDanmakuOpts.animeName;
+        if ('1' === switchButton.getAttribute(attrKey)) {
+            switchButton.setAttribute(attrKey, '0');
+            searchInputEle.value = searchOpts.animeName || '';
+            return;
         }
-        const { _episode_key, seriesOrMovieId } = window.ede.searchDanmakuOpts;
-        const episode_info = JSON.parse(localStorage.getItem(_episode_key));
-        const { animeOriginalTitle } = episode_info;
-        if (animeOriginalTitle) {
-            e.target.setAttribute(attrKey, '1');
-            return searchInputEle.value = animeOriginalTitle;
-        }
-        ApiClient.getItem(ApiClient.getCurrentUserId(), seriesOrMovieId).then(item => {
-            if (item.OriginalTitle) {
-                e.target.setAttribute(attrKey, '1');
-                searchInputEle.value = item.OriginalTitle;
-                episode_info.animeOriginalTitle = item.OriginalTitle;
-                localStorage.setItem(_episode_key, JSON.stringify(episode_info));
-                window.ede.episode_info.animeOriginalTitle = item.OriginalTitle;
+
+        const runtimeEpisodeInfo = window.ede.episode_info || {};
+        let animeOriginalTitle = searchOpts.animeOriginalTitle
+            || runtimeEpisodeInfo.animeOriginalTitle
+            || '';
+        if (!animeOriginalTitle && searchOpts.seriesOrMovieId) {
+            try {
+                const item = await ApiClient.getItem(
+                    ApiClient.getCurrentUserId(),
+                    searchOpts.seriesOrMovieId
+                );
+                animeOriginalTitle = item && item.OriginalTitle ? item.OriginalTitle : '';
+            } catch (error) {
+                console.error('获取原标题失败:', error);
             }
-        });
+        }
+
+        if (!animeOriginalTitle) {
+            embyToast({ text: '未找到原标题' });
+            return;
+        }
+
+        switchButton.setAttribute(attrKey, '1');
+        searchInputEle.value = animeOriginalTitle;
+        searchOpts.animeOriginalTitle = animeOriginalTitle;
+        if (window.ede.episode_info) {
+            window.ede.episode_info.animeOriginalTitle = animeOriginalTitle;
+        }
+
+        // 旧实现读取了从未直接写入的 _episode_key，JSON.parse(null) 后会抛错。
+        // 更新实际存在的 API 分区缓存；无缓存时按钮仍可直接使用父级元数据。
+        if (searchOpts._episode_key) {
+            Object.keys(localStorage)
+            .filter(key => key.startsWith(lsLocalKeys.apiPrefix)
+                && key.endsWith(searchOpts._episode_key))
+            .forEach(key => {
+                try {
+                    const cachedEpisodeInfo = JSON.parse(localStorage.getItem(key));
+                    if (cachedEpisodeInfo) {
+                        cachedEpisodeInfo.animeOriginalTitle = animeOriginalTitle;
+                        localStorage.setItem(key, JSON.stringify(cachedEpisodeInfo));
+                    }
+                } catch (error) {
+                    console.warn('原标题缓存更新失败:', error);
+                }
+            });
+        }
     }
 
     function doDanmakuAnimeSelect(value, index, option) {
@@ -4169,7 +4205,7 @@
             bgmEpisodeIndex: episodeNumSelect.selectedIndex,
             animeId: anime.animeId,
             animeTitle: anime.animeTitle,
-            animeOriginalTitle: '',
+            animeOriginalTitle: window.ede.searchDanmakuOpts.animeOriginalTitle || '',
             imageUrl: anime.imageUrl,
             seriesOrMovieId: seriesOrMovieId,
             apiPrefix: anime.apiPrefix,
