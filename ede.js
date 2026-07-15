@@ -532,34 +532,136 @@
     }
     // ------ require end ------
 
-    /*
-     * A JavaScript implementation of the RSA Data Security, Inc. MD5 Message
-     * Digest Algorithm, as defined in RFC 1321.
-     * Version 2.2 Copyright (C) Paul Johnston 1999 - 2009
-     * Other contributors: Greg Holt, Andrew Kepert, Ydnar, Lostinet
-     * Distributed under the BSD License
-     * See http://pajhome.org.uk/crypt/md5 for more info.
-     */
-    // 简化的MD5实现，用于文件哈希计算
+    // 浏览器端增量 MD5。Web Crypto 不支持 MD5，因此不能用 subtle.digest 替代。
+    // 弹弹 play 的文件特征码是视频前 16 MiB 的 MD5。
+    const md5Shift = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const md5Table = Array.from({ length: 64 }, (_, i) =>
+        Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) | 0
+    );
+
+    function md5RotateLeft(value, amount) {
+        return (value << amount) | (value >>> (32 - amount));
+    }
+
+    function md5HexByte(value) {
+        return value.toString(16).padStart(2, '0');
+    }
+
     var SparkMD5 = {
         ArrayBuffer: function() {
-            this._buff = new DataView(new ArrayBuffer(0));
-            this._length = 0;
-            this._hash = [1732584193, -271733879, -1732584194, 271733878];
+            this.reset();
+        },
+    };
+
+    SparkMD5.ArrayBuffer.prototype.reset = function() {
+        this._state = new Int32Array([
+            0x67452301,
+            0xefcdab89 | 0,
+            0x98badcfe | 0,
+            0x10325476,
+        ]);
+        this._tail = new Uint8Array(0);
+        this._length = 0;
+        return this;
+    };
+
+    SparkMD5.ArrayBuffer.prototype._processBlock = function(bytes, offset) {
+        const words = new Int32Array(16);
+        for (let i = 0; i < 16; i++) {
+            const pos = offset + i * 4;
+            words[i] = bytes[pos]
+                | (bytes[pos + 1] << 8)
+                | (bytes[pos + 2] << 16)
+                | (bytes[pos + 3] << 24);
         }
+
+        let a = this._state[0];
+        let b = this._state[1];
+        let c = this._state[2];
+        let d = this._state[3];
+
+        for (let i = 0; i < 64; i++) {
+            let f;
+            let wordIndex;
+            if (i < 16) {
+                f = (b & c) | (~b & d);
+                wordIndex = i;
+            } else if (i < 32) {
+                f = (d & b) | (~d & c);
+                wordIndex = (5 * i + 1) % 16;
+            } else if (i < 48) {
+                f = b ^ c ^ d;
+                wordIndex = (3 * i + 5) % 16;
+            } else {
+                f = c ^ (b | ~d);
+                wordIndex = (7 * i) % 16;
+            }
+            const previousD = d;
+            d = c;
+            c = b;
+            const sum = (a + f + md5Table[i] + words[wordIndex]) | 0;
+            b = (b + md5RotateLeft(sum, md5Shift[i])) | 0;
+            a = previousD;
+        }
+
+        this._state[0] = (this._state[0] + a) | 0;
+        this._state[1] = (this._state[1] + b) | 0;
+        this._state[2] = (this._state[2] + c) | 0;
+        this._state[3] = (this._state[3] + d) | 0;
     };
 
     SparkMD5.ArrayBuffer.prototype.append = function(arrayBuffer) {
-        console.log('[SparkMD5] append called with buffer size:', arrayBuffer.byteLength);
-        // 简化实现：直接使用crypto API如果可用
+        const input = arrayBuffer instanceof Uint8Array
+            ? arrayBuffer
+            : new Uint8Array(arrayBuffer);
+        this._length += input.byteLength;
+
+        const bytes = new Uint8Array(this._tail.byteLength + input.byteLength);
+        bytes.set(this._tail, 0);
+        bytes.set(input, this._tail.byteLength);
+
+        let offset = 0;
+        while (offset + 64 <= bytes.byteLength) {
+            this._processBlock(bytes, offset);
+            offset += 64;
+        }
+        this._tail = new Uint8Array(bytes.subarray(offset));
         return this;
     };
 
     SparkMD5.ArrayBuffer.prototype.end = function() {
-        // 返回32位MD5哈希值（官方API要求）
-        const mockHash = 'a1b2c3d4e5f6789012345678901234567890abcd'.substring(0, 32);
-        console.log('[SparkMD5] end called, returning 32-bit MD5 hash:', mockHash);
-        return mockHash;
+        const tailLength = this._tail.byteLength;
+        const zeroPadding = tailLength < 56 ? 56 - tailLength : 120 - tailLength;
+        const finalBytes = new Uint8Array(tailLength + zeroPadding + 8);
+        finalBytes.set(this._tail, 0);
+        finalBytes[tailLength] = 0x80;
+
+        const bitLengthLow = (this._length * 8) >>> 0;
+        const bitLengthHigh = Math.floor(this._length / 0x20000000) >>> 0;
+        const lengthOffset = finalBytes.byteLength - 8;
+        for (let i = 0; i < 4; i++) {
+            finalBytes[lengthOffset + i] = (bitLengthLow >>> (8 * i)) & 0xff;
+            finalBytes[lengthOffset + 4 + i] = (bitLengthHigh >>> (8 * i)) & 0xff;
+        }
+        for (let offset = 0; offset < finalBytes.byteLength; offset += 64) {
+            this._processBlock(finalBytes, offset);
+        }
+
+        let digest = '';
+        for (let i = 0; i < 4; i++) {
+            const word = this._state[i];
+            digest += md5HexByte(word & 0xff)
+                + md5HexByte((word >>> 8) & 0xff)
+                + md5HexByte((word >>> 16) & 0xff)
+                + md5HexByte((word >>> 24) & 0xff);
+        }
+        this.reset();
+        return digest;
     };
 
     class EDE {
@@ -755,29 +857,44 @@
         return await ApiClient.getItem(ApiClient.getCurrentUserId(), id);
     }
 
-    async function fetchSearchEpisodes(anime, episode, prefix) {
+    async function fetchSearchEpisodes(anime, episode, prefix, tmdbId, signal) {
         if (!anime) { throw new Error('anime is required'); }
-        // 使用传入的 prefix 构造 URL
-        const url = `${prefix}/search/episodes?anime=${anime}${episode ? `&episode=${episode}` : ''}`;
-        const searchResult = await fetchJson(url)
+        const apiPrefix = typeof prefix === 'string' && prefix.trim()
+            ? prefix.trim().replace(/\/$/, '')
+            : dandanplayApi.prefix.replace(/\/$/, '');
+        const params = new URLSearchParams();
+        params.set('anime', anime);
+        if (episode !== undefined && episode !== null && episode !== '' && episode !== 'movie') {
+            params.set('episode', episode);
+        }
+        if (tmdbId) {
+            params.set('tmdbId', tmdbId);
+        }
+        const url = `${apiPrefix}/search/episodes?${params.toString()}`;
+        const searchResult = await fetchJson(url, { signal })
             .catch((error) => {
+                if (error && error.name === 'AbortError') { throw error; }
                 console.error(`[API请求] search/episodes 查询失败: ${error.message}`);
                 return null;
             });
-        console.log(`[API请求] search/episodes 查询成功`, searchResult);
+        if (searchResult && !Array.isArray(searchResult.animes)) {
+            searchResult.animes = [];
+        }
+        console.log(`[API请求] search/episodes 查询完成`, searchResult);
         return searchResult;
     }
 
-    async function fetchComment(episodeId) {
+    async function fetchComment(episodeId, signal, apiPrefix) {
         // 优先使用当前匹配信息中记录的 API 地址
-        const prefix = window.ede.episode_info?.apiPrefix || dandanplayApi.prefix;
+        const prefix = apiPrefix || window.ede.episode_info?.apiPrefix || dandanplayApi.prefix;
         const url = `${prefix}/comment/${episodeId}?withRelated=true&chConvert=${window.ede.chConvert}`;
-        return fetchJson(url)
+        return fetchJson(url, { signal })
             .then((data) => {
                 console.log('[获取]弹幕成功: ' + data.comments.length);
                 return data.comments;
             })
             .catch((error) => {
+                if (error && error.name === 'AbortError') { throw error; }
                 console.log('[获取]弹幕失败:', error);
                 return null;
             });
@@ -923,6 +1040,9 @@
 
     async function fetchJson(url, opts = {}) {
         const { token, headers, body } = opts;
+        // 只使用调用者显式传入的 signal；设置页搜索、Bangumi 更新等请求
+        // 不应被当前播放项切换时的 loadController 误取消。
+        const signal = opts.signal;
         let { method = 'GET' } = opts;
         if (method === 'GET' && body) {
             method = 'POST';
@@ -945,6 +1065,7 @@
                 method: method,
                 headers: requestHeaders,
                 body: requestBody,
+                signal: signal,
             });
             if (!response.ok) {
                 throw new Error(`HTTP error! Status: ${response.status}`);
@@ -963,17 +1084,21 @@
         }
     }
 
-    async function getMapByEmbyItemInfo() {
+    async function getMapByEmbyItemInfo(expectedItemId) {
         let item = await getEmbyItemInfo();
+        // playbackstart 可能早于 playbackManager.currentItem() 切换完成。加载链已经
+        // 知道目标 ItemId 时直接读取目标项目，避免先为上一集做完整哈希/匹配再丢弃。
+        if (expectedItemId && (!item || item.Id !== expectedItemId)) {
+            item = await fatchEmbyItemInfo(expectedItemId);
+        }
         if (!item) {
             // this only working on quickDebug
-            item = await fatchEmbyItemInfo(window.ede.itemId);
+            item = await fatchEmbyItemInfo(expectedItemId || window.ede.itemId);
         }
         if (!item) { return null; } // getEmbyItemInfo from playbackManager null, will next called
         if (!['Episode', 'Movie'].includes(item.Type)) {
             return console.error('不支持的类型');
         }
-        window.ede.itemId = item.Id;
         let _id;
         let animeName;
         let episodeName;
@@ -991,7 +1116,7 @@
                 episodeName = seriesName + (seasonNumber && seasonNumber !== 1 ? ` ${seasonNumber}` : '');
             }
             animeName = seriesName;
-            if (seasonNumber != 1) {
+            if (seasonNumber !== undefined && seasonNumber !== null && seasonNumber != 1) {
                 animeName += ' ' + seasonNumber;
             }
         } else {
@@ -1025,6 +1150,44 @@
         const mediaSource = item.MediaSources && item.MediaSources[0];
         console.log(`[Stream] 最终MediaSources数量: ${item.MediaSources ? item.MediaSources.length : 0}`);
 
+        const seriesOrMovieId = item.SeriesId || item.Id;
+        let seriesOrMovieInfo = item;
+        if (seriesOrMovieId !== item.Id) {
+            try {
+                seriesOrMovieInfo = await fatchEmbyItemInfo(seriesOrMovieId) || item;
+            } catch (error) {
+                console.warn('[自动匹配] 获取父级 Series 元数据失败:', error);
+            }
+        }
+        const animeOriginalTitle = seriesOrMovieInfo.OriginalTitle || '';
+        const providerIds = seriesOrMovieInfo.ProviderIds || item.ProviderIds || {};
+
+        const mediaPath = (mediaSource && mediaSource.Path) || item.Path || '';
+        const mediaBaseName = mediaPath ? mediaPath.split(/[\\/]/).pop() : '';
+        const fileName = mediaBaseName || episodeName || item.Name || animeName;
+        const titleVariants = [];
+        const addTitleVariant = (value) => {
+            if (value && !titleVariants.includes(value)) {
+                titleVariants.push(value);
+            }
+        };
+        addTitleVariant(episodeName);
+        addTitleVariant(animeName);
+        addTitleVariant(seriesName || item.Name);
+        addTitleVariant(animeOriginalTitle);
+        if (item.Type === 'Episode' && seriesName && seasonNumber !== undefined && episodeNumber !== undefined) {
+            addTitleVariant(`${seriesName} S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`);
+            addTitleVariant(`${seriesName} Season ${seasonNumber}`);
+            addTitleVariant(`${seriesName} 第${seasonNumber}季`);
+            addTitleVariant(`${seriesName} ${seasonNumber}`);
+            if (animeOriginalTitle) {
+                addTitleVariant(`${animeOriginalTitle} S${String(seasonNumber).padStart(2, '0')}E${String(episodeNumber).padStart(2, '0')}`);
+                addTitleVariant(`${animeOriginalTitle} Season ${seasonNumber}`);
+                addTitleVariant(`${animeOriginalTitle} 第${seasonNumber}季`);
+                addTitleVariant(`${animeOriginalTitle} ${seasonNumber}`);
+            }
+        }
+
         // 参考embyToLocalPlayer项目的方式构建流媒体URL
         let streamUrl = null;
         if (mediaSource) {
@@ -1032,15 +1195,15 @@
             const mediaSourceId = mediaSource.Id;
             const deviceId = ApiClient.deviceId();
             const apiKey = ApiClient.accessToken();
-            const serverAddress = ApiClient.serverAddress();
-
-            // 检测是否为Emby服务器
-            const isEmby = serverAddress.includes('/emby/') || ApiClient.appName().toLowerCase().includes('emby');
-            const extraStr = isEmby ? '/emby' : '';
-
-            // 构建流媒体URL，参考embyToLocalPlayer的方式
+            const serverAddress = ApiClient.serverAddress().replace(/\/$/, '');
             const container = item.Path ? item.Path.split('.').pop() : 'mkv';
-            streamUrl = `${serverAddress}${extraStr}/videos/${itemId}/stream?DeviceId=${deviceId}&MediaSourceId=${mediaSourceId}&api_key=${apiKey}&Static=true&Container=${container}`;
+            const streamParams = new URLSearchParams();
+            streamParams.set('DeviceId', deviceId);
+            streamParams.set('MediaSourceId', mediaSourceId);
+            streamParams.set('api_key', apiKey);
+            streamParams.set('Static', 'true');
+            streamParams.set('Container', container);
+            streamUrl = `${serverAddress}/Videos/${itemId}/stream?${streamParams.toString()}`;
 
             console.log(`[Stream] 认证信息 - ApiKey: ${apiKey ? '已获取' : '未获取'}, DeviceId: ${deviceId}`);
         } else {
@@ -1048,6 +1211,7 @@
         }
 
         return {
+            itemId: item.Id,
             _id: _id,
             _id_key: _id_key,
             _season_key: _season_key,
@@ -1055,11 +1219,19 @@
             animeId: animeId,
             episode: episode, // this is episode index, not a program index
             animeName: animeName,
-            seriesOrMovieId: item.SeriesId || item.Id,
-            // 新增：提取匹配所需的文件信息
+            animeOriginalTitle,
+            seriesOrMovieId,
+            mediaType: item.Type,
+            seasonId: item.SeasonId,
+            titleVariants,
+            fileName,
+            mediaPath,
+            providerIds,
+            tmdbId: providerIds.Tmdb || providerIds.TMDB || '',
+            // 提取匹配所需的文件信息
             streamUrl: streamUrl,
-            size: mediaSource?.Size,
-            duration: (mediaSource?.RunTimeTicks || 0) / 10000000, // Ticks to seconds
+            size: (mediaSource && mediaSource.Size) || item.Size,
+            duration: ((mediaSource && mediaSource.RunTimeTicks) || item.RunTimeTicks || 0) / 10000000, // Ticks to seconds
             episodeName: episodeName,
             seriesName,
             seasonNumber,
@@ -1067,144 +1239,275 @@
         };
     }
 
-    // 通过缓存中的剧集名称与偏移量进行匹配
-    async function lsSeasonSearchEpisodes(_season_key, episode) {
+    function getApiConfigs() {
+        return {
+            official: {
+                name: '官方API',
+                prefix: corsProxy + 'https://api.dandanplay.net/api/v2',
+                enabled: lsGetItem(lsKeys.useOfficialApi.id),
+            },
+            custom: {
+                name: '自定义API',
+                prefix: lsGetItem(lsKeys.customApiPrefix.id),
+                enabled: lsGetItem(lsKeys.useCustomApi.id),
+            },
+        };
+    }
+
+    function getApiPriority() {
+        const stored = lsGetItem(lsKeys.apiPriority.id);
+        if (Array.isArray(stored)) { return stored; }
+        return stored === 'custom' ? ['custom', 'official'] : ['official', 'custom'];
+    }
+
+    function getEnabledApis(apiConfigs = getApiConfigs(), apiPriority = getApiPriority()) {
+        const orderedKeys = apiPriority.slice();
+        Object.keys(apiConfigs).forEach(apiKey => {
+            if (!orderedKeys.includes(apiKey)) { orderedKeys.push(apiKey); }
+        });
+        return orderedKeys
+            .map(apiKey => ({ apiKey, config: apiConfigs[apiKey] }))
+            .filter(entry => entry.config && entry.config.enabled
+                && typeof entry.config.prefix === 'string' && entry.config.prefix.trim());
+    }
+
+    function getEpisodeCacheKey(_episode_key) {
+        const enabledApis = getEnabledApis().map(entry => entry.apiKey);
+        // 1.48 修复了伪哈希、错季候选和集数选择。升级逐集缓存命名空间，
+        // 避免旧版自动写入的错误结果继续短路新匹配；季度手动映射使用独立 key，仍会保留。
+        return lsLocalKeys.apiPrefix + `v2_${enabledApis.join('_')}_` + _episode_key;
+    }
+
+    // 手动选过的季度映射优先于哈希和模糊猜测，并保留其 API 来源。
+    async function lsSeasonSearchEpisodes(_season_key, episode, apiConfigs, apiPriority, itemInfoMap = {}, signal) {
         const seasonInfoListStr = window.localStorage.getItem(_season_key);
-        if (!seasonInfoListStr) {
+        if (!seasonInfoListStr) { return null; }
+        let seasonInfoList;
+        try {
+            seasonInfoList = JSON.parse(seasonInfoListStr);
+        } catch (error) {
+            console.warn('seasonInfo 缓存损坏，忽略:', error);
             return null;
         }
-        const seasonInfoList = JSON.parse(seasonInfoListStr);
-        let minPositiveDiff = Infinity;
-        let selectedSeasonInfo = null;
-        for (let i = 0; i < seasonInfoList.length; i++) {
+        if (!Array.isArray(seasonInfoList)) { return null; }
+
+        const enabledApis = getEnabledApis(apiConfigs, apiPriority);
+        for (let i = seasonInfoList.length - 1; i >= 0; i--) {
             const seasonInfo = seasonInfoList[i];
-            const adjustedEpisode = episode + seasonInfo.episodeOffset;
-            if (adjustedEpisode > 0 && adjustedEpisode < minPositiveDiff) {
-                minPositiveDiff = adjustedEpisode;
-                selectedSeasonInfo = seasonInfo;
+            if (!seasonInfo || !seasonInfo.name) { continue; }
+            const newEpisode = Number(episode) + Number(seasonInfo.episodeOffset || 0);
+            if (!Number.isFinite(newEpisode) || newEpisode <= 0) { continue; }
+            const orderedApis = enabledApis.slice().sort((a, b) => {
+                const aPreferred = a.config.prefix === seasonInfo.apiPrefix ? 1 : 0;
+                const bPreferred = b.config.prefix === seasonInfo.apiPrefix ? 1 : 0;
+                return bPreferred - aPreferred;
+            });
+            for (const entry of orderedApis) {
+                const tmdbId = entry.apiKey === 'official' ? itemInfoMap.tmdbId : null;
+                const animaInfo = await fetchSearchEpisodes(
+                    seasonInfo.name,
+                    newEpisode,
+                    entry.config.prefix,
+                    tmdbId,
+                    signal
+                );
+                const selectedAnime = selectBestMatch(seasonInfo.name, animaInfo && animaInfo.animes, {
+                    seasonNumber: itemInfoMap.seasonNumber,
+                    episode: newEpisode,
+                    mediaType: itemInfoMap.mediaType,
+                    animeId: seasonInfo.animeId,
+                    episodeWasFiltered: true,
+                });
+                if (!selectedAnime) { continue; }
+                seasonInfo.apiPrefix = entry.config.prefix;
+                seasonInfo.apiName = entry.config.name;
+                seasonInfo.animeId = selectedAnime.animeId;
+                window.localStorage.setItem(_season_key, JSON.stringify(seasonInfoList));
+                console.log(`命中seasonInfo缓存: ${seasonInfo.name},偏移量: ${seasonInfo.episodeOffset},集: ${newEpisode}`);
+                return {
+                    animaInfo: { animes: [selectedAnime] },
+                    newEpisode,
+                    apiPrefix: entry.config.prefix,
+                    apiName: entry.config.name,
+                };
             }
-        }
-        if (selectedSeasonInfo) {
-            const newEpisode = episode + selectedSeasonInfo.episodeOffset;
-            console.log(`命中seasonInfo缓存: ${selectedSeasonInfo.name},偏移量: ${selectedSeasonInfo.episodeOffset},集: ${newEpisode}`);
-            const animaInfo = await fetchSearchEpisodes(selectedSeasonInfo.name, newEpisode);
-            return { animaInfo, newEpisode, };
         }
         return null;
     }
 
-    async function autoFailback(animeName, episodeIndex, seriesOrMovieId) {
-        let rvt = await movieAutoFailback(animeName, episodeIndex);
-        if (rvt) { return rvt; }
-
+    async function autoFailback(animeName, episodeIndex, seriesOrMovieId, apiConfig, context = {}, signal) {
+        if (context.mediaType === 'Movie') {
+            const movieResult = await movieAutoFailback(animeName, apiConfig.prefix, context, signal);
+            if (movieResult) { return movieResult; }
+        }
         const seriesOrMovieInfo = await ApiClient.getItem(ApiClient.getCurrentUserId(), seriesOrMovieId);
-        
-        
-        const animeOriginalTitle = seriesOrMovieInfo.OriginalTitle;
-        rvt = await oriTitleAutoFailback(animeName, episodeIndex, animeOriginalTitle);
-        if (rvt) { return rvt; }
+        const animeOriginalTitle = seriesOrMovieInfo && seriesOrMovieInfo.OriginalTitle;
+        return oriTitleAutoFailback(animeName, episodeIndex, animeOriginalTitle, apiConfig.prefix, context, signal);
     }
 
-    async function tmdbAutoFailback(animeName, episodeIndex, tmdbId) {
+    async function tmdbAutoFailback(animeName, episodeIndex, tmdbId, prefix, context = {}, signal) {
         if (!tmdbId) { return null; }
         console.log(`标题名: ${animeName},自动匹配未查询到结果,将使用元信息中的 tmdbId,重试一次`);
-        animaInfo = await fetchSearchEpisodes(animeOriginalTitle, episodeIndex);
-        if (animaInfo.animes.length < 1) { return null; }
-        console.log(`使用原标题名: ${animeOriginalTitle},自动匹配成功`);
-        return { animeName, animaInfo, animeOriginalTitle, };
+        const animaInfo = await fetchSearchEpisodes(animeName, episodeIndex, prefix, tmdbId, signal);
+        const selectedAnime = selectBestMatch(animeName, animaInfo && animaInfo.animes, {
+            ...context,
+            episode: episodeIndex,
+            episodeWasFiltered: true,
+        });
+        return selectedAnime ? { animeName, animaInfo: { animes: [selectedAnime] } } : null;
     }
 
-    async function oriTitleAutoFailback(animeName, episodeIndex, animeOriginalTitle) {
+    async function oriTitleAutoFailback(animeName, episodeIndex, animeOriginalTitle, prefix, context = {}, signal) {
         // from: https://github.com/Izumiko/jellyfin-danmaku/blob/jellyfin/ede.js#L886
         // const seriesOrMovieInfo = await ApiClient.getItem(ApiClient.getCurrentUserId(), seriesOrMovieId);
         // if (!seriesOrMovieInfo.OriginalTitle) { return null; }
         if (!animeOriginalTitle) { return null; }
         console.log(`标题名: ${animeName},自动匹配未查询到结果,将使用原标题名,重试一次`);
-        // const animeOriginalTitle = seriesOrMovieInfo.OriginalTitle;
-        animaInfo = await fetchSearchEpisodes(animeOriginalTitle, episodeIndex);
-        if (animaInfo.animes.length < 1) { return null; }
+        const animaInfo = await fetchSearchEpisodes(animeOriginalTitle, episodeIndex, prefix, null, signal);
+        const selectedAnime = selectBestMatch(animeOriginalTitle, animaInfo && animaInfo.animes, {
+            ...context,
+            episode: episodeIndex,
+            episodeWasFiltered: true,
+        });
+        if (!selectedAnime) { return null; }
         console.log(`使用原标题名: ${animeOriginalTitle},自动匹配成功`);
-        return { animeName, animaInfo, animeOriginalTitle, };
+        return { animeName, animaInfo: { animes: [selectedAnime] }, animeOriginalTitle };
     }
 
-    async function movieAutoFailback(animeName, episodeIndex) {
+    async function movieAutoFailback(animeName, prefix, context = {}, signal) {
         console.log(`自动匹配未查询到结果,可能为非番剧,将移除章节过滤,重试一次`);
-        let animaInfo = await fetchSearchEpisodes(animeName);
-        if (animaInfo.animes.length > 0) {
-            console.log(`移除章节过滤,自动匹配成功,转换为目标章节索引 0`);
-            if (isNaN(episodeIndex)) { episodeIndex = 0; }
-            // const episodeInfo = animaInfo.animes[0].episodes[episodeIndex - 1 ?? 0];
-            const episodeInfo = animaInfo.animes[0].episodes[episodeIndex];
-            if (!episodeInfo) {
-                return null;
-            }
-            animaInfo.animes[0].episodes = [episodeInfo];
-            return { animeName, animaInfo, };
-        }
+        const animaInfo = await fetchSearchEpisodes(animeName, null, prefix, null, signal);
+        const selectedAnime = selectBestMatch(animeName, animaInfo && animaInfo.animes, {
+            ...context,
+            mediaType: 'Movie',
+            episode: 'movie',
+        });
+        return selectedAnime ? { animeName, animaInfo: { animes: [selectedAnime] } } : null;
     }
 
     // 智能匹配函数：从候选列表中选择最佳匹配
-    function selectBestMatch(searchTitle, candidates) {
-        if (!candidates || candidates.length === 0) return null;
+    function selectBestMatch(searchTitle, candidates, context = {}) {
+        if (!Array.isArray(candidates) || candidates.length === 0) { return null; }
+        const parsedSearch = parseSearchKeyword(searchTitle || '');
+        const expectedSeason = Number.isFinite(Number(context.seasonNumber))
+            ? Number(context.seasonNumber)
+            : parsedSearch.season;
+        const hasExpectedSeason = expectedSeason !== null && expectedSeason !== undefined
+            && Number.isFinite(Number(expectedSeason));
+        const expectedEpisode = context.episode === 'movie' || context.episode === undefined
+            ? parsedSearch.episode
+            : Number(context.episode);
+        const expectedTitle = normalizeTitle(parsedSearch.title);
+        if (!expectedTitle && !context.trustExactHash) { return null; }
 
-        console.log(`[智能匹配] 搜索标题: "${searchTitle}", 候选数量: ${candidates.length}`);
-
-        // 解析搜索标题
-        const parsedSearch = parseSearchKeyword(searchTitle);
-        console.log(`[智能匹配] 解析搜索标题: ${JSON.stringify(parsedSearch)}`);
-
-        // 计算相似度得分
-        const scoredCandidates = candidates.map(candidate => {
-            const score = calculateMatchScore(parsedSearch.title, candidate);
-
-            // 季度和集数匹配加分
-            if (parsedSearch.season && candidate.animeTitle) {
-                const candidateParsed = parseSearchKeyword(candidate.animeTitle);
-                if (candidateParsed.season === parsedSearch.season) {
-                    score.total += 0.15; // 季度匹配加分
-                    console.log(`[智能匹配] 季度匹配加分: ${candidate.animeTitle}`);
-                }
+        const scoredCandidates = [];
+        candidates.forEach(candidate => {
+            if (!candidate || !candidate.animeTitle) { return; }
+            const type = String(candidate.type || '').toLowerCase();
+            if (context.mediaType === 'Movie' && type && type !== 'movie') { return; }
+            if (context.mediaType === 'Episode' && type) {
+                const allowedTypes = Number(expectedSeason) === 0
+                    ? ['tvseries', 'web', 'ova', 'tvspecial']
+                    : ['tvseries', 'web'];
+                if (!allowedTypes.includes(type)) { return; }
             }
 
-            // 集数匹配加分 (多种方式检测)
-            if (parsedSearch.episode) {
-                let episodeMatched = false;
-
-                // 方式1: 从episodeId末尾提取集数 (如181180001 -> 1)
-                if (candidate.episodeId) {
-                    const episodeFromId = parseInt(candidate.episodeId.toString().slice(-3));
-                    if (episodeFromId === parsedSearch.episode) {
-                        score.total += 0.25; // episodeId匹配加分更高
-                        episodeMatched = true;
-                        console.log(`[智能匹配] episodeId集数匹配加分: ${candidate.animeTitle} (${episodeFromId})`);
-                    }
-                }
-
-                // 方式2: 从episodeTitle提取集数
-                if (!episodeMatched && candidate.episodeTitle) {
-                    const episodeMatch = candidate.episodeTitle.match(/第?(\d+)[话集]/);
-                    if (episodeMatch && parseInt(episodeMatch[1]) === parsedSearch.episode) {
-                        score.total += 0.2; // episodeTitle匹配加分
-                        console.log(`[智能匹配] episodeTitle集数匹配加分: ${candidate.animeTitle} - ${candidate.episodeTitle}`);
-                    }
-                }
+            const parsedCandidate = parseSearchKeyword(candidate.animeTitle);
+            const hasCandidateSeason = parsedCandidate.season !== null && parsedCandidate.season !== undefined
+                && Number.isFinite(Number(parsedCandidate.season));
+            if (hasExpectedSeason && hasCandidateSeason
+                && Number(parsedCandidate.season) !== Number(expectedSeason)) {
+                return;
             }
 
-            console.log(`[智能匹配] "${candidate.animeTitle}" (${candidate.typeDescription}) - 得分: ${score.total.toFixed(2)}`);
-            return { ...candidate, score: score.total, scoreDetails: score };
+            const episodes = Array.isArray(candidate.episodes) && candidate.episodes.length
+                ? candidate.episodes
+                : (candidate.episodeId ? [candidate] : []);
+            let selectedEpisode = null;
+            if (context.trustExactHash && episodes.length === 1) {
+                selectedEpisode = episodes[0];
+            } else if (Number.isFinite(expectedEpisode)) {
+                const exactEpisodes = episodes.filter(item => extractEpisodeNumber(item) === expectedEpisode);
+                if (exactEpisodes.length === 1) {
+                    selectedEpisode = exactEpisodes[0];
+                } else if (context.episodeWasFiltered && episodes.length === 1
+                    && extractEpisodeNumber(episodes[0]) === null) {
+                    // /search/episodes 已由服务端按 episode 过滤；仅在返回唯一且标题无编号时接受。
+                    selectedEpisode = episodes[0];
+                } else {
+                    return;
+                }
+            } else if (context.mediaType === 'Movie' && episodes.length === 1) {
+                selectedEpisode = episodes[0];
+            } else {
+                return;
+            }
+
+            const normalizedCandidate = normalizeTitle(parsedCandidate.title);
+            if (!normalizedCandidate && !context.trustExactHash) { return; }
+            const providerSeasonConfirmed = context.mediaType === 'Movie'
+                || !hasExpectedSeason
+                || Number(expectedSeason) === 1
+                || (parsedSearch.season !== null
+                    && Number(parsedSearch.season) === Number(expectedSeason))
+                || (hasCandidateSeason
+                    && Number(parsedCandidate.season) === Number(expectedSeason));
+            const providerTrusted = !!context.providerIdFiltered
+                && candidates.length === 1
+                && providerSeasonConfirmed;
+            let score = context.trustExactHash || providerTrusted
+                ? 1
+                : calculateStringSimilarity(expectedTitle, normalizedCandidate);
+            if (!context.trustExactHash && !providerTrusted && expectedTitle === normalizedCandidate) { score = 1; }
+            if (expectedSeason && parsedCandidate.season === expectedSeason) { score += 0.08; }
+            if (context.animeId != null && context.animeId != -1 && candidate.animeId == context.animeId) {
+                score += 0.2;
+            }
+            scoredCandidates.push({
+                candidate: {
+                    ...candidate,
+                    episodes: [selectedEpisode],
+                },
+                score,
+                providerTrusted,
+            });
         });
 
-        // 按得分排序
         scoredCandidates.sort((a, b) => b.score - a.score);
-
-        // 选择得分最高的候选
-        const bestMatch = scoredCandidates[0];
-        if (bestMatch.score > 0.15) { // 进一步降低阈值，提高匹配成功率
-            console.log(`[智能匹配] 选择最佳匹配: "${bestMatch.animeTitle}" (得分: ${bestMatch.score.toFixed(2)})`);
-            return bestMatch;
+        if (scoredCandidates.length === 0
+            || (!scoredCandidates[0].providerTrusted
+                && scoredCandidates[0].score < (context.trustExactHash ? 1 : 0.78))) {
+            return null;
         }
+        if (scoredCandidates.length > 1
+            && scoredCandidates[0].candidate.animeId != scoredCandidates[1].candidate.animeId
+            && scoredCandidates[0].score - scoredCandidates[1].score < 0.06) {
+            console.warn('[智能匹配] 候选过于接近，拒绝自动选择，请手动确认');
+            return null;
+        }
+        console.log(`[智能匹配] 选择: "${scoredCandidates[0].candidate.animeTitle}" (得分: ${scoredCandidates[0].score.toFixed(2)})`);
+        return scoredCandidates[0].candidate;
+    }
 
-        console.log(`[智能匹配] 没有找到足够好的匹配 (最高得分: ${bestMatch.score.toFixed(2)})`);
+    function extractEpisodeNumber(episodeInfo) {
+        if (!episodeInfo) { return null; }
+        if (episodeInfo.episodeNumber !== undefined
+            && episodeInfo.episodeNumber !== null
+            && episodeInfo.episodeNumber !== '') {
+            const explicitNumber = Number(episodeInfo.episodeNumber);
+            if (Number.isFinite(explicitNumber)) { return explicitNumber; }
+        }
+        const title = String(episodeInfo.episodeTitle || '');
+        const patterns = [
+            /第\s*(\d+(?:\.\d+)?)\s*[话集回]/i,
+            /(?:^|\s)(?:EP?|Episode)\s*0*(\d+(?:\.\d+)?)(?:\s|$|[-:：.、])/i,
+            /^\s*0*(\d+(?:\.\d+)?)(?:\s|$|[-:：.、])/,
+            /\[\s*0*(\d+(?:\.\d+)?)\s*\]/,
+        ];
+        for (const pattern of patterns) {
+            const match = pattern.exec(title);
+            if (match) { return Number(match[1]); }
+        }
         return null;
     }
 
@@ -1257,20 +1560,24 @@
 
     // 标题标准化函数
     function normalizeTitle(title) {
-        return title
+        let normalized = String(title || '');
+        if (typeof normalized.normalize === 'function') {
+            normalized = normalized.normalize('NFKC');
+        }
+        return normalized
             .toLowerCase()
             .replace(/[：:]/g, '')
             .replace(/\s+/g, ' ')
-            .replace(/[^\w\s\u4e00-\u9fff]/g, '') // 保留中文、英文、数字和空格
+            .replace(/[^\w\s\u00c0-\u024f\u0400-\u04ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g, '')
             .trim();
     }
 
     // 解析搜索关键词，提取标题、季数和集数
     function parseSearchKeyword(keyword) {
-        keyword = keyword.trim();
+        keyword = String(keyword || '').trim();
 
         // 1. 优先匹配 SXXEXX 格式
-        const sePattern = /^(.+?)\s*S(\d{1,2})E(\d{1,4})$/i;
+        const sePattern = /^(.+?)\s*S(\d{1,2})E(\d{1,4})(?:\b|$)/i;
         const seMatch = sePattern.exec(keyword);
         if (seMatch) {
             return {
@@ -1295,6 +1602,13 @@
             { pattern: /^(.*?)\s*([Ⅰ-Ⅻ])$/,
               handler: (m) => {
                   const romanMap = {'Ⅰ': 1, 'Ⅱ': 2, 'Ⅲ': 3, 'Ⅳ': 4, 'Ⅴ': 5, 'Ⅵ': 6, 'Ⅶ': 7, 'Ⅷ': 8, 'Ⅸ': 9, 'Ⅹ': 10, 'Ⅺ': 11, 'Ⅻ': 12};
+                  return romanMap[m[2].toUpperCase()];
+              }
+            },
+            // ASCII 罗马数字 I-XII（例如 OVERLORD IV）
+            { pattern: /^(.*?)\s+(I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII)$/i,
+              handler: (m) => {
+                  const romanMap = {I: 1, II: 2, III: 3, IV: 4, V: 5, VI: 6, VII: 7, VIII: 8, IX: 9, X: 10, XI: 11, XII: 12};
                   return romanMap[m[2].toUpperCase()];
               }
             },
@@ -1377,12 +1691,14 @@
             .map(word => word.trim());
     }
 
-    async function fetchMatchApi(payload, prefix) {
-        const url = `${prefix}/match`;
+    async function fetchMatchApi(payload, prefix, signal) {
+        const apiPrefix = typeof prefix === 'string' && prefix.trim()
+            ? prefix.trim().replace(/\/$/, '')
+            : dandanplayApi.prefix.replace(/\/$/, '');
+        const url = `${apiPrefix}/match`;
         console.log(`[自动匹配] 尝试 match 接口`);
         try {
             const requestHeaders = {
-                'Accept-Encoding': 'gzip',
                 'Accept': 'application/json',
                 'Content-Type': 'application/json',
             };
@@ -1392,7 +1708,8 @@
             const response = await fetch(url, {
                 method: 'POST',
                 headers: requestHeaders,
-                body: requestBody
+                body: requestBody,
+                signal,
             });
 
             if (!response.ok) {
@@ -1411,106 +1728,87 @@
             }
             return matchResult;
         } catch (error) {
+            if (error && error.name === 'AbortError') { throw error; }
             console.warn(`[自动匹配] match 失败:`, error.message || error);
             return null;
         }
     }
 
-    async function calculateFileHash(streamUrl, fileSize) {
+    function createAbortError(message) {
+        const error = new Error(message || '操作已取消');
+        error.name = 'AbortError';
+        return error;
+    }
+
+    async function calculateFileHash(streamUrl, fileSize, signal) {
         if (!streamUrl || !fileSize) {
             console.warn('缺少 streamUrl 或 fileSize，无法计算哈希。');
             return null;
         }
 
-        console.log(`[Hash] 使用流媒体URL: ${streamUrl ? '已获取' : '未获取'}`);
-
-        if (!streamUrl.includes('api_key=')) {
-            console.warn('[Hash] 流媒体URL缺少api_key参数，可能导致认证失败');
-        }
-
-        const authHeaders = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            'Accept': '*/*',
-            'Accept-Encoding': 'identity'
-        };
-
-        const CHUNK_SIZE = 16 * 1024 * 1024; // 16MB
+        const CHUNK_SIZE = 16 * 1024 * 1024;
+        const targetLength = Math.min(Number(fileSize), CHUNK_SIZE);
+        if (!Number.isFinite(targetLength) || targetLength <= 0) { return null; }
         const spark = new SparkMD5.ArrayBuffer();
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        const abortFromParent = () => { if (controller) { controller.abort(); } };
+        if (signal) {
+            if (signal.aborted) { throw createAbortError('文件哈希计算已取消'); }
+            if (controller && typeof signal.addEventListener === 'function') {
+                signal.addEventListener('abort', abortFromParent, { once: true });
+            }
+        }
+        const timeoutId = controller ? setTimeout(() => controller.abort(), 30000) : null;
 
         try {
-            if (fileSize < CHUNK_SIZE * 2) {
-                console.log(`[Hash] 文件大小 (${(fileSize / 1024 / 1024).toFixed(2)}MB) 小于32MB，将下载整个文件计算哈希。`);
+            const response = await fetch(streamUrl, {
+                headers: {
+                    'Accept': '*/*',
+                    'Range': `bytes=0-${targetLength - 1}`,
+                },
+                signal: controller ? controller.signal : signal,
+            });
+            if (!response.ok) {
+                throw new Error(`下载文件头部失败: ${response.status} ${response.statusText}`);
+            }
 
-                const response = await fetch(streamUrl, {
-                    headers: authHeaders,
-                    timeout: 30000
-                });
-
-                if (!response.ok) {
-                    throw new Error(`下载文件失败: ${response.status} ${response.statusText}`);
+            let received = 0;
+            if (response.body && typeof response.body.getReader === 'function') {
+                const reader = response.body.getReader();
+                while (received < targetLength) {
+                    const result = await reader.read();
+                    if (result.done) { break; }
+                    const remaining = targetLength - received;
+                    const chunk = result.value.byteLength > remaining
+                        ? result.value.subarray(0, remaining)
+                        : result.value;
+                    spark.append(chunk);
+                    received += chunk.byteLength;
                 }
-
-                console.log(`[Hash] 响应状态: ${response.status}, Content-Length: ${response.headers.get('content-length')}`);
-                const arrayBuffer = await response.arrayBuffer();
-                spark.append(arrayBuffer);
+                if (received >= targetLength) {
+                    try { await reader.cancel(); } catch (error) { /* response may already be closed */ }
+                }
             } else {
-                console.log(`[Hash] 文件大小 (${(fileSize / 1024 / 1024).toFixed(2)}MB)，将分块下载计算哈希。`);
-
-                console.log('[Hash] 正在下载文件头部 16MB...');
-                const headRequestHeaders = {
-                    ...authHeaders,
-                    'Range': `bytes=0-${CHUNK_SIZE - 1}`,
-                    'Accept-Ranges': 'bytes'
-                };
-
-                const headResponse = await fetch(streamUrl, {
-                    headers: headRequestHeaders,
-                    timeout: 30000
-                });
-
-                if (!headResponse.ok) {
-                    throw new Error(`下载文件头部失败: ${headResponse.status} ${headResponse.statusText}`);
-                }
-
-                console.log(`[Hash] 头部响应状态: ${headResponse.status}, Content-Range: ${headResponse.headers.get('content-range')}`);
-                const headBuffer = await headResponse.arrayBuffer();
-                spark.append(headBuffer);
-                console.log('[Hash] 文件头部下载完成。');
-
-                console.log('[Hash] 正在下载文件尾部 16MB...');
-                const tailRequestHeaders = {
-                    ...authHeaders,
-                    'Range': `bytes=${fileSize - CHUNK_SIZE}-${fileSize - 1}`,
-                    'Accept-Ranges': 'bytes'
-                };
-
-                const tailResponse = await fetch(streamUrl, {
-                    headers: tailRequestHeaders,
-                    timeout: 30000
-                });
-
-                if (!tailResponse.ok) {
-                    throw new Error(`下载文件尾部失败: ${tailResponse.status} ${tailResponse.statusText}`);
-                }
-
-                console.log(`[Hash] 尾部响应状态: ${tailResponse.status}, Content-Range: ${tailResponse.headers.get('content-range')}`);
-                const tailBuffer = await tailResponse.arrayBuffer();
-                spark.append(tailBuffer);
-                console.log('[Hash] 文件尾部下载完成。');
+                const buffer = await response.arrayBuffer();
+                const bytes = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, targetLength));
+                spark.append(bytes);
+                received = bytes.byteLength;
+            }
+            if (received < targetLength) {
+                throw new Error(`文件头部数据不完整: ${received}/${targetLength}`);
             }
             const hash = spark.end();
-            console.log(`[Hash] 文件哈希计算成功: ${hash}`);
-            console.log(`[Hash] 哈希值详情 - 长度: ${hash.length}, 值: ${hash}`);
+            console.log(`[Hash] 已计算文件前 ${(received / 1024 / 1024).toFixed(2)} MiB 的 MD5: ${hash}`);
             return hash;
         } catch (error) {
+            if (signal && signal.aborted) { throw error; }
             console.warn('[Hash] 文件哈希计算过程中发生错误:', error);
-            console.warn('[Hash] 错误详情:', {
-                message: error.message,
-                streamUrl: streamUrl,
-                fileSize: fileSize,
-                authHeaders: Object.keys(authHeaders)
-            });
             return null;
+        } finally {
+            if (timeoutId) { clearTimeout(timeoutId); }
+            if (signal && controller && typeof signal.removeEventListener === 'function') {
+                signal.removeEventListener('abort', abortFromParent);
+            }
         }
     }
 
@@ -1536,282 +1834,192 @@
         };
     }
 
-    async function searchEpisodes(itemInfoMap) {
-        const { _season_key, animeName, episodeName, episode, seriesOrMovieId, streamUrl, size, duration } = itemInfoMap;
+    async function searchEpisodes(itemInfoMap, signal) {
+        const { _season_key, animeName, episodeName, episode } = itemInfoMap;
         console.log(`[自动匹配] 标题名: ${episodeName}` + (episode ? `,章节过滤: ${episode}` : ''));
-        console.log(`[Debug] searchEpisodes调用 - streamUrl: ${streamUrl ? '已获取' : '未获取'}, size: ${size}, duration: ${duration}`);
+        const apiPriority = getApiPriority();
+        const apiConfigs = getApiConfigs();
+        const enabledApis = getEnabledApis(apiConfigs, apiPriority);
+        if (enabledApis.length === 0) { return null; }
 
-        // 读取用户定义的API优先级
-        const apiPriority = lsGetItem(lsKeys.apiPriority.id);
-        const apiConfigs = {
-            official: { name: '官方API', prefix: corsProxy + 'https://api.dandanplay.net/api/v2', enabled: lsGetItem(lsKeys.useOfficialApi.id) },
-            custom: { name: '自定义API', prefix: lsGetItem(lsKeys.customApiPrefix.id), enabled: lsGetItem(lsKeys.useCustomApi.id) }
-        };
-
-        // 尝试哈希匹配(含 /match 调用)
-        const hashMatchResult = await tryMatchByHash(episodeName, streamUrl, size, duration, apiConfigs, apiPriority);
-        if (hashMatchResult) {
-            return hashMatchResult;
+        // 用户手动修正过的季度/偏移映射是最强的本地证据。
+        const cachedSeason = await lsSeasonSearchEpisodes(
+            _season_key, episode, apiConfigs, apiPriority, itemInfoMap, signal
+        );
+        if (cachedSeason) {
+            return {
+                animeOriginalTitle: itemInfoMap.animeOriginalTitle || '',
+                animaInfo: cachedSeason.animaInfo,
+                bgmEpisodeIndex: cachedSeason.newEpisode - 1,
+                apiPrefix: cachedSeason.apiPrefix,
+                apiName: cachedSeason.apiName,
+            };
         }
 
-        for (const apiKey of apiPriority) {
-            const config = apiConfigs[apiKey];
-            if (!config || !config.enabled || (apiKey === 'custom' && !config.prefix)) {
-                continue;
-            }
+        const hashMatchResult = await tryMatchByHash(itemInfoMap, apiConfigs, apiPriority, signal);
+        if (hashMatchResult) { return hashMatchResult; }
 
-            // 尝试 /search/episodes 接口 (带集数)
-            let searchTitle = episodeName;
-            let searchEpisode = episode;
-
-            if (apiKey === 'official') {
-                const parsed = parseAnimeName(episodeName);
-                if (parsed.season !== null) {
-                    searchTitle = parsed.season === 1 ? parsed.title : `${parsed.title} 第${parsed.season}季`;
-                    searchEpisode = parsed.episode;
-                    console.log(`[自动匹配][官方API优化] 格式化搜索: 标题='${searchTitle}', 集数=${searchEpisode}`);
+        const titleVariants = Array.isArray(itemInfoMap.titleVariants)
+            ? itemInfoMap.titleVariants.slice()
+            : [episodeName, animeName];
+        const seenTitles = new Set();
+        for (const entry of enabledApis) {
+            for (const rawTitle of titleVariants) {
+                if (!rawTitle) { continue; }
+                const parsed = parseSearchKeyword(rawTitle);
+                let searchTitle = rawTitle;
+                let searchEpisode = episode === 'movie' ? null : Number(episode);
+                if (entry.apiKey === 'official' && parsed.season) {
+                    searchTitle = parsed.season === 1
+                        ? parsed.title
+                        : `${parsed.title} 第${parsed.season}季`;
+                    if (parsed.episode) { searchEpisode = parsed.episode; }
                 }
-            }
-            console.log(`[自动匹配][${config.name}] 尝试 /search/episodes 接口, 标题名: ${searchTitle}, 集数: ${searchEpisode}`);
-            let searchAnimaInfo = await fetchSearchEpisodes(searchTitle, searchEpisode, config.prefix);
-            if (searchAnimaInfo && searchAnimaInfo.animes.length > 0) {
-                console.log(`[${config.name}] 带集数搜索成功`);
-                return { animaInfo: searchAnimaInfo, apiPrefix: config.prefix };
-            }
-
-            // 尝试 /search/episodes 接口 (不带集数)
-            console.log(`[${config.name}] 带集数搜索失败，尝试不带集数...`);
-            searchAnimaInfo = await fetchSearchEpisodes(episodeName, null, config.prefix);
-            if (searchAnimaInfo && searchAnimaInfo.animes.length > 0) {
-                console.log(`[${config.name}] 不带集数搜索成功`);
-                return { animaInfo: searchAnimaInfo, apiPrefix: config.prefix };
-            }
-        }
-
-        // 使用缓存中的剧集标题与集偏移量进行匹配
-        let animaRes = await lsSeasonSearchEpisodes(_season_key, episode);
-        if (animaRes) {
-            const bgmEpisodeIndex = animaRes.newEpisode - 1;
-            if (animaRes.animaInfo && animaRes.animaInfo.animes.length > 0) {
-                return { animeOriginalTitle: '', animaInfo: animaRes.animaInfo, bgmEpisodeIndex };
-            }
-        }
-
-        // 默认匹配方式
-        const currentPriority = apiPriority === 'custom' && apiConfigs.custom.enabled && apiConfigs.custom.prefix?.trim()
-            ? 'custom'
-            : 'official';
-        const selectedApiConfig = (apiConfigs[currentPriority].enabled && apiConfigs[currentPriority].prefix?.trim())
-            ? apiConfigs[currentPriority]
-            : apiConfigs.custom;
-        const animaInfo = await fetchSearchEpisodes(animeName, episode, selectedApiConfig.prefix);
-        if (animaInfo && animaInfo.animes.length > 0) {
-            return { animeOriginalTitle: '', animaInfo };
-        }
-
-        const res = await autoFailback(animeName, episode, seriesOrMovieId);
-        if (res) {
-            return res;
-        }
-    }
-
-    async function tryMatchByHash(animeName, streamUrl, size, duration, apiConfigs, apiPriority) {
-        const matchPayload = {
-            fileName: animeName,
-            fileHash: 'a1b2c3d4e5f67890abcd1234ef567890', // 默认假哈希
-            fileSize: size || 0,
-            videoDuration: Math.floor(duration || 0),
-            matchMode: "hashAndFileName"
-        };
-
-        // 仅在有文件路径时才计算哈希值
-        if (streamUrl && size > 0) {
-            console.log(`准备通过播放链接计算文件哈希`);
-            matchPayload.fileHash = await calculateFileHash(streamUrl, size);
-            if (matchPayload.fileHash) {
-                console.log(`文件哈希计算完成: ${matchPayload.fileHash}`);
-            } else {
-                console.warn('[Hash] 文件哈希计算失败，将使用假哈希值进行匹配。');
-                // matchPayload.fileHash = 'a1b2c3d4e5f67890abcd1234ef567890';
-            }
-        } else {
-            console.warn('未找到播放链接或文件大小，将使用假哈希值进行匹配。');
-            // matchPayload.fileHash = 'a1b2c3d4e5f67890abcd1234ef567890';
-        }
-
-        // 尝试 /match 接口（按优先级）
-        for (const apiKey of apiPriority) {
-            const config = apiConfigs[apiKey];
-            if (!config || !config.enabled || (apiKey === 'custom' && !config.prefix)) {
-                continue;
-            }
-
-            console.log(`[自动匹配] 尝试 ${config.name} /match 接口, 请求体:`, {...matchPayload, fileHash: matchPayload.fileHash ? '...' : null});
-            const matchResult = await fetchMatchApi(matchPayload, config.prefix);
-            if (matchResult && matchResult.isMatched && matchResult.animes && matchResult.animes.length > 0) {
-                console.log(`${config.name} /match 接口直接匹配成功，将直接使用返回的 episodeId`);
-                const match = matchResult.animes[0];
+                const queryKey = `${entry.apiKey}|${normalizeTitle(searchTitle)}|${searchEpisode}`;
+                if (seenTitles.has(queryKey)) { continue; }
+                seenTitles.add(queryKey);
+                const animaInfo = await fetchSearchEpisodes(
+                    searchTitle,
+                    searchEpisode,
+                    entry.config.prefix,
+                    entry.apiKey === 'official' ? itemInfoMap.tmdbId : null,
+                    signal
+                );
+                const candidates = animaInfo && animaInfo.animes;
+                const selectedAnime = selectBestMatch(searchTitle, candidates, {
+                    seasonNumber: itemInfoMap.seasonNumber,
+                    episode: episode === 'movie' ? 'movie' : searchEpisode,
+                    mediaType: itemInfoMap.mediaType,
+                    animeId: itemInfoMap.animeId,
+                    episodeWasFiltered: searchEpisode !== null && Number.isFinite(Number(searchEpisode)),
+                    providerIdFiltered: entry.apiKey === 'official'
+                        && !!itemInfoMap.tmdbId
+                        && Array.isArray(candidates)
+                        && candidates.length === 1,
+                });
+                if (!selectedAnime) { continue; }
                 return {
-                    directMatch: true,
-                    apiPrefix: config.prefix,
-                    apiName: config.name,
-                    episodeInfo: {
-                        ...match,
-                        episodes: [{ episodeId: match.episodeId, episodeTitle: match.episodeTitle }],
-                        imageUrl: match.imageUrl
-                    }
+                    animeOriginalTitle: itemInfoMap.animeOriginalTitle || '',
+                    animaInfo: { animes: [selectedAnime] },
+                    apiPrefix: entry.config.prefix,
+                    apiName: entry.config.name,
                 };
             }
-
-            // 如果 /match 接口返回了候选列表但没有直接匹配，尝试智能选择
-            if (matchResult && !matchResult.isMatched && matchResult.animes && matchResult.animes.length > 0) {
-                console.log(`[${config.name}] /match 接口返回候选列表，尝试智能匹配...`);
-                const bestMatch = selectBestMatch(animeName, matchResult.animes);
-                if (bestMatch) {
-                    console.log(`[${config.name}] 智能匹配选择:`, bestMatch.animeTitle);
-                    return {
-                        directMatch: true,
-                        apiPrefix: config.prefix,
-                        apiName: config.name,
-                        episodeInfo: {
-                            ...bestMatch,
-                            episodes: [{ episodeId: bestMatch.episodeId, episodeTitle: bestMatch.episodeTitle }],
-                            imageUrl: bestMatch.imageUrl
-                        }
-                    };
-                }
-            }
         }
-
         return null;
     }
 
-    async function getEpisodeInfo(is_auto = true) {
-        const itemInfoMap = await getMapByEmbyItemInfo();
-        if (!itemInfoMap) { return null; }
-        const { _episode_key, animeId, episode, seriesOrMovieId } = itemInfoMap;
-
-        // 下一集/上一集推理逻辑
-        const previous_info = window.ede.previous_episode_info;
-        if (is_auto && previous_info && previous_info.episodeId && previous_info.seriesOrMovieId === seriesOrMovieId) {
-            const previousEpisodeIndex = previous_info.episodeIndex; // 0-based
-            const currentEpisodeNumber = episode; // 1-based
-            const previousEpisodeId = parseInt(previous_info.episodeId, 10);
-
-            let predictedEpisodeId = null;
-            let direction = '';
-
-            // 播放下一集 (e.g., from ep1(index 0) to ep2(number 2))
-            if (currentEpisodeNumber === previousEpisodeIndex + 2) {
-                predictedEpisodeId = previousEpisodeId + 1;
-                direction = '下一集';
-            }
-            // 播放上一集 (e.g., from ep2(index 1) to ep1(number 1))
-            else if (currentEpisodeNumber === previousEpisodeIndex) {
-                predictedEpisodeId = previousEpisodeId - 1;
-                direction = '上一集';
-            }
-
-            if (predictedEpisodeId) {
-                console.log(`[推理匹配] 检测到播放'${direction}'，尝试使用推断的 episodeId: ${predictedEpisodeId}`);
-                const comments = await fetchComment(predictedEpisodeId);
-                if (comments && comments.length > 0) {
-                    console.log(`[推理匹配] 成功！使用 episodeId: ${predictedEpisodeId}`);
-                    const predictedEpisodeInfo = {
-                        ...itemInfoMap,
-                        episodeId: predictedEpisodeId,
-                        episodeTitle: `第 ${currentEpisodeNumber} 集 (推断)`,
-                        animeId: previous_info.animeId,
-                        animeTitle: previous_info.animeTitle,
-                        imageUrl: previous_info.imageUrl,
-                        seriesOrMovieId: seriesOrMovieId,
-                        episodeIndex: currentEpisodeNumber - 1,
-                    };
-                    // 不写入缓存，因为这只是一个快速的推断
-                    return predictedEpisodeInfo;
-                } else {
-                    console.log(`[推理匹配] 失败，episodeId: ${predictedEpisodeId} 无弹幕，回退到常规匹配。`);
-                }
-            }
-        }
-
-        // 修正缓存键，区分官方和自定义API
-        const useOfficialApi = lsGetItem(lsKeys.useOfficialApi.id);
-        const useCustomApi = lsGetItem(lsKeys.useCustomApi.id);
-        const apiPriority = lsGetItem(lsKeys.apiPriority.id);
-        const enabledApis = apiPriority.filter(apiKey => {
-            if (apiKey === 'official') return useOfficialApi;
-            if (apiKey === 'custom') return useCustomApi;
-            return false;
-        });
-        const unique_episode_key = lsLocalKeys.apiPrefix + `${enabledApis.join('_')}_` + _episode_key;
-        if (is_auto && window.localStorage.getItem(unique_episode_key)) {
-            return JSON.parse(window.localStorage.getItem(unique_episode_key));
-        }
-
-        const res = await searchEpisodes(itemInfoMap);
-
-        const useOfficial = lsGetItem(lsKeys.useOfficialApi.id);
-        const useCustom = lsGetItem(lsKeys.useCustomApi.id);
-        if (!useOfficial && !useCustom) {
+    async function tryMatchByHash(itemInfoMap, apiConfigs, apiPriority, signal) {
+        const { fileName, streamUrl, size, duration } = itemInfoMap;
+        if (!streamUrl || !size) {
+            console.warn('[Hash] 缺少播放链接或文件大小，跳过 /match，禁止使用伪哈希。');
             return null;
         }
+        const fileHash = await calculateFileHash(streamUrl, size, signal);
+        if (!fileHash) { return null; }
+        const matchPayload = {
+            fileName,
+            fileHash,
+            fileSize: Number(size) || 0,
+            videoDuration: Math.floor(duration || 0),
+            matchMode: 'hashAndFileName',
+        };
+
+        for (const entry of getEnabledApis(apiConfigs, apiPriority)) {
+            const matchResult = await fetchMatchApi(matchPayload, entry.config.prefix, signal);
+            const selectedAnime = selectBestMatch(
+                itemInfoMap.episodeName || itemInfoMap.animeName,
+                matchResult && matchResult.animes,
+                {
+                    seasonNumber: itemInfoMap.seasonNumber,
+                    episode: itemInfoMap.episode,
+                    mediaType: itemInfoMap.mediaType,
+                    animeId: itemInfoMap.animeId,
+                    trustExactHash: !!(matchResult && matchResult.isMatched),
+                }
+            );
+            if (!selectedAnime) { continue; }
+            const selectedEpisode = selectedAnime.episodes[0];
+            return {
+                directMatch: true,
+                apiPrefix: entry.config.prefix,
+                apiName: entry.config.name,
+                episodeInfo: {
+                    ...selectedAnime,
+                    episodeId: selectedEpisode.episodeId,
+                    episodeTitle: selectedEpisode.episodeTitle,
+                },
+            };
+        }
+        return null;
+    }
+
+    async function getEpisodeInfo(is_auto = true, signal, expectedItemId) {
+        const itemInfoMap = await getMapByEmbyItemInfo(expectedItemId);
+        if (!itemInfoMap) { return null; }
+        const { _episode_key, episode, seriesOrMovieId } = itemInfoMap;
+        const unique_episode_key = getEpisodeCacheKey(_episode_key);
+        if (is_auto) {
+            const cached = window.localStorage.getItem(unique_episode_key);
+            if (cached) {
+                try { return JSON.parse(cached); } catch (error) { console.warn('章节缓存损坏，重新匹配:', error); }
+            }
+        }
+        if (getEnabledApis().length === 0) { return null; }
+
+        const res = await searchEpisodes(itemInfoMap, signal);
         if (!res) {
             console.log(`弹弹 Play 章节匹配失败`);
-            // 播放界面右下角添加弹幕信息
             appendvideoOsdDanmakuInfo();
-            // toastByDanmaku('弹弹 Play 章节匹配失败', 'error');
             return null;
         }
 
-        // 处理 directMatch 的情况
         if (res.directMatch && res.episodeInfo) {
-            console.log(`使用 /match 接口直接匹配的结果`);
             const episodeIndex = isNaN(episode) ? 0 : episode - 1;
             const episodeInfo = {
+                itemId: itemInfoMap.itemId,
                 episodeId: res.episodeInfo.episodeId,
                 episodeTitle: res.episodeInfo.episodeTitle,
                 episodeIndex,
                 bgmEpisodeIndex: episodeIndex,
                 animeId: res.episodeInfo.animeId,
                 animeTitle: res.episodeInfo.animeTitle,
-                animeOriginalTitle: '',
+                animeOriginalTitle: itemInfoMap.animeOriginalTitle || '',
                 imageUrl: res.episodeInfo.imageUrl,
                 apiName: res.apiName,
                 apiPrefix: res.apiPrefix,
                 seriesOrMovieId: seriesOrMovieId,
+                seasonId: itemInfoMap.seasonId,
             };
             window.localStorage.setItem(unique_episode_key, JSON.stringify(episodeInfo));
             return episodeInfo;
         }
 
-        // 处理传统搜索结果
-        if (!res.animaInfo || res.animaInfo.animes.length === 0) {
+        const animes = res.animaInfo && res.animaInfo.animes;
+        if (!Array.isArray(animes) || animes.length !== 1
+            || !Array.isArray(animes[0].episodes) || animes[0].episodes.length !== 1) {
             console.log(`弹弹 Play 章节匹配失败`);
             appendvideoOsdDanmakuInfo();
             return null;
         }
 
-        const { animeOriginalTitle, animaInfo } = res;
-        let selectAnime_id = 1;
-        if (animeId != -1) {
-            for (let index = 0; index < animaInfo.animes.length; index++) {
-                if (animaInfo.animes[index].animeId == animeId) {
-                    selectAnime_id = index + 1;
-                }
-            }
-        }
-        selectAnime_id = parseInt(selectAnime_id) - 1;
+        const selectedAnime = animes[0];
+        const selectedEpisode = selectedAnime.episodes[0];
         const episodeIndex = isNaN(episode) ? 0 : episode - 1;
         const episodeInfo = {
-            episodeId: animaInfo.animes[selectAnime_id].episodes[0].episodeId,
-            episodeTitle: animaInfo.animes[selectAnime_id].episodes[0].episodeTitle,
+            itemId: itemInfoMap.itemId,
+            episodeId: selectedEpisode.episodeId,
+            episodeTitle: selectedEpisode.episodeTitle,
             episodeIndex,
-            bgmEpisodeIndex: res.bgmEpisodeIndex ? res.bgmEpisodeIndex : episodeIndex,
-            animeId: animaInfo.animes[selectAnime_id].animeId,
-            animeTitle: animaInfo.animes[selectAnime_id].animeTitle,
-            animeOriginalTitle,
+            bgmEpisodeIndex: res.bgmEpisodeIndex !== undefined ? res.bgmEpisodeIndex : episodeIndex,
+            animeId: selectedAnime.animeId,
+            animeTitle: selectedAnime.animeTitle,
+            animeOriginalTitle: res.animeOriginalTitle || itemInfoMap.animeOriginalTitle || '',
+            imageUrl: selectedAnime.imageUrl,
+            apiName: res.apiName,
+            apiPrefix: res.apiPrefix,
             seriesOrMovieId: seriesOrMovieId,
+            seasonId: itemInfoMap.seasonId,
         };
         localStorage.setItem(unique_episode_key, JSON.stringify(episodeInfo));
         return episodeInfo;
@@ -1819,11 +2027,11 @@
 
     // copy from https://github.com/Izumiko/jellyfin-danmaku/blob/74598c7bcb388f1288d6f7c7b03103e31af248ef/ede.js#L1069
     // thanks for Izumiko
-    async function getCommentsByPluginApi(mediaServerItemId) {
+    async function getCommentsByPluginApi(mediaServerItemId, signal) {
         // const path = window.location.pathname.replace(/\/web\/(index\.html)?/, '/api/danmu/');
         // const url = window.location.origin + path + jellyfinItemId + '/raw';
         const url = `${ApiClient.serverAddress()}/api/danmu/${mediaServerItemId}/raw?X-Emby-Token=${ApiClient.accessToken()}`;
-        const response = await fetch(url);
+        const response = await fetch(url, { signal: signal });
         if (!response.ok) {
             return null;
         }
